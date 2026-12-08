@@ -2,6 +2,7 @@ use crate::device::{self, Device, Step};
 use crate::keys;
 use crate::protocol::{self, Binding, Macro, MacroEvent, Profile};
 use crate::store::{self, Config};
+use crate::tray::TrayCmd;
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui,
 };
@@ -104,8 +105,10 @@ pub struct App {
     gear_hover: Option<f64>,
     /// A newer GitHub release, once the startup check finds one.
     update: Option<crate::update::Found>,
-    /// System tray icon (kept alive for the app's lifetime).
-    tray: Option<tray_icon::TrayIcon>,
+    /// System tray state (kept alive for the app's lifetime).
+    tray: Option<crate::tray::TrayState>,
+    last_tray_tooltip: String,
+    tray_menu_key: (Vec<String>, usize),
     low_battery_warned: bool,
     /// "Start with Windows" (the Run registry value is the source of truth).
     autostart: bool,
@@ -309,6 +312,11 @@ impl App {
         cc.egui_ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
         let (cfg, how) = Config::load();
         let dev = Device::start(cc.egui_ctx.clone());
+        let tray = {
+            crate::tray::set_window(cc);
+            crate::tray::create(cc.egui_ctx.clone(), dev.clone(), &cfg.profiles, cfg.active)
+        };
+        let tray_menu_key = (cfg.profiles.iter().map(|p| p.name.clone()).collect(), cfg.active);
         let mut app = App {
             cfg,
             dev,
@@ -335,10 +343,9 @@ impl App {
             gear: load_gear(&cc.egui_ctx),
             gear_hover: None,
             update: None, // started below if the setting is on
-            tray: {
-                crate::tray::set_window(cc);
-                crate::tray::create(cc.egui_ctx.clone())
-            },
+            tray,
+            last_tray_tooltip: String::new(),
+            tray_menu_key,
             low_battery_warned: false,
             autostart: crate::tray::autostart_enabled() && crate::tray::set_autostart(true), // refresh the path in case the exe moved
             window_seen: None,
@@ -371,6 +378,22 @@ impl App {
             app.toast("Imported your macro library from the official app");
         }
         app
+    }
+
+    fn switch_profile(&mut self, idx: usize, send_to_mouse: bool) {
+        if idx >= self.cfg.profiles.len() || idx == self.cfg.active {
+            return;
+        }
+        self.cfg.active = idx;
+        if send_to_mouse {
+            self.mark(Dirty::Full);
+            if self.cfg.auto_save {
+                self.toast(format!("Applying “{}” to the mouse…", self.cfg.profile().name));
+            }
+        } else {
+            self.applied = (self.cfg.profiles.clone(), idx);
+            self.cfg.save();
+        }
     }
 
     /// Icon for a key/mouse code: outlined normally, filled when `active` (hovered/selected).
@@ -756,6 +779,23 @@ fn shortcut_label(mods: u8, key: u8) -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mut tray_cmds = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Ok(cmd) = tray.rx.try_recv() {
+                tray_cmds.push(cmd);
+            }
+        }
+        for cmd in tray_cmds {
+            match cmd {
+                TrayCmd::SwitchProfile { idx, already_sent } => {
+                    self.switch_profile(idx, !already_sent);
+                }
+                TrayCmd::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
         // remember where the window is, saved once it has stopped moving for a second
         let (outer, inner, minimized) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().minimized));
         if let (Some(o), Some(n), false) = (outer, inner, minimized.unwrap_or(false)) {
@@ -772,7 +812,11 @@ impl eframe::App for App {
             }
         }
         // closing the window keeps Rust Shark in the system tray (tray menu > Quit exits)
-        if self.cfg.close_to_tray && self.tray.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+        if self.cfg.close_to_tray
+            && self.tray.is_some()
+            && !crate::tray::is_force_quit()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             crate::tray::hide();
         }
@@ -801,6 +845,18 @@ impl eframe::App for App {
             self.toast("The mouse missed a change: re-sending your settings");
         }
         let status = self.dev.snapshot();
+        if let Some(tray) = &self.tray {
+            let tip = crate::tray::format_tooltip(&status, &self.cfg.profile().name);
+            if tip != self.last_tray_tooltip {
+                tray.set_tooltip(&tip);
+                self.last_tray_tooltip = tip;
+            }
+            let key = (self.cfg.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), self.cfg.active);
+            if key != self.tray_menu_key {
+                tray.sync_menu(&self.cfg.profiles, self.cfg.active);
+                self.tray_menu_key = key;
+            }
+        }
         if self.cfg.low_battery_alert {
             match status.battery {
                 Some((1, lvl)) if lvl <= 2 => {
@@ -1010,10 +1066,29 @@ impl App {
                     ui.painter().circle_filled(r.center(), 5.0, dot);
                     ui.label(text);
                 });
+                let mut switch_to = None;
+                let active_name = self.cfg.profile().name.clone();
+                let profiles_snap: Vec<(usize, String, bool)> = self
+                    .cfg
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, p.name.clone(), i == self.cfg.active))
+                    .collect();
                 chip(ui, |ui| {
                     ui.label(RichText::new("Profile").color(MUTED));
-                    ui.label(RichText::new(&self.cfg.profile().name).strong());
+                    ui.menu_button(RichText::new(format!("{active_name} ▾")).strong(), |ui| {
+                        for (i, name, active) in &profiles_snap {
+                            if ui.selectable_label(*active, name).clicked() {
+                                switch_to = Some(*i);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 });
+                if let Some(i) = switch_to {
+                    self.switch_profile(i, true);
+                }
             });
         });
     }
@@ -2822,11 +2897,7 @@ impl App {
                 }
             }
             if let Some(i) = switch_to {
-                self.cfg.active = i;
-                self.mark(Dirty::Full);
-                if self.cfg.auto_save {
-                    self.toast(format!("Applying “{}” to the mouse…", self.cfg.profile().name));
-                }
+                self.switch_profile(i, true);
             }
 
             ui.add_space(8.0);
