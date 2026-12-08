@@ -39,6 +39,9 @@ pub struct Config {
     /// Keep automatic backups (startup and before deletes/resets/imports/restores).
     #[serde(default = "yes")]
     pub auto_backup: bool,
+    /// Show a warning toast when mouse battery drops to 20% or below.
+    #[serde(default = "yes")]
+    pub low_battery_alert: bool,
 }
 
 /// Saved window rect `[x, y, w, h]`, read without loading the whole config.
@@ -163,12 +166,12 @@ impl Config {
         }
         if recovered {
             let profiles = import_official().unwrap_or_else(|| vec![Profile::default()]);
-            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true }, "recovered");
+            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true }, "recovered");
         }
         if let Some(profiles) = import_official() {
-            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true }, "imported");
+            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true }, "imported");
         }
-        (Config { profiles: vec![Profile::default()], active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true }, "default")
+        (Config { profiles: vec![Profile::default()], active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true }, "default")
     }
 
     pub fn save(&self) {
