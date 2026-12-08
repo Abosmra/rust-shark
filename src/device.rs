@@ -160,7 +160,10 @@ impl Feature {
     }
 
     fn set(&self, data: &[u8]) -> bool {
-        assert!(data.first() != Some(&0x10), "report 0x10 reboots the mouse into its bootloader");
+        // Report 0x10 reboots the mouse into its bootloader (firmware-update mode).
+        if data.first() == Some(&0x10) {
+            return false;
+        }
         unsafe { HidD_SetFeature(self.0, data.as_ptr() as _, data.len() as u32) != 0 }
     }
 }
