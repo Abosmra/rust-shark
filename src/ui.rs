@@ -106,6 +106,7 @@ pub struct App {
     update: Option<crate::update::Found>,
     /// System tray icon (kept alive for the app's lifetime).
     tray: Option<tray_icon::TrayIcon>,
+    low_battery_warned: bool,
     /// "Start with Windows" (the Run registry value is the source of truth).
     autostart: bool,
     /// Window rect seen last frame and when it last changed (saved once it settles).
@@ -338,6 +339,7 @@ impl App {
                 crate::tray::set_window(cc);
                 crate::tray::create(cc.egui_ctx.clone())
             },
+            low_battery_warned: false,
             autostart: crate::tray::autostart_enabled() && crate::tray::set_autostart(true), // refresh the path in case the exe moved
             window_seen: None,
             window_moved: Instant::now(),
@@ -799,6 +801,20 @@ impl eframe::App for App {
             self.toast("The mouse missed a change: re-sending your settings");
         }
         let status = self.dev.snapshot();
+        if self.cfg.low_battery_alert {
+            match status.battery {
+                Some((1, lvl)) if lvl <= 2 => {
+                    if !self.low_battery_warned {
+                        self.low_battery_warned = true;
+                        self.toast("Low battery (≤20%) — connect your mouse to charge");
+                    }
+                }
+                Some((state, lvl)) if state == 2 || state == 3 || lvl >= 4 => {
+                    self.low_battery_warned = false;
+                }
+                _ => {}
+            }
+        }
         // tell once when retries have stopped
         let gave_up = status.no_reply_streak > 2;
         if gave_up && !self.told_no_reply {
@@ -2770,6 +2786,16 @@ impl App {
                         *self.p() = p;
                         self.mark(Dirty::LightPower);
                     }
+                    ui.add_space(18.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+                    setting_row(ui, "Low battery warning", "Show a warning when battery drops to 20% or below", |ui| {
+                        let mut on = self.cfg.low_battery_alert;
+                        if toggle(ui, &mut on).changed() {
+                            self.cfg.low_battery_alert = on;
+                            self.cfg.save();
+                        }
+                    });
                 });
                 n.push(card_natural(ui.ctx()));
             });
