@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod device;
+mod i18n;
 mod icons_data;
 mod keys;
 mod protocol;
