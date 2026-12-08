@@ -42,6 +42,9 @@ pub struct Config {
     /// Show a warning toast when mouse battery drops to 20% or below.
     #[serde(default = "yes")]
     pub low_battery_alert: bool,
+    /// UI language (defaults to Windows UI language on first run).
+    #[serde(default = "crate::i18n::system_default")]
+    pub language: crate::i18n::Lang,
 }
 
 /// Saved window rect `[x, y, w, h]`, read without loading the whole config.
@@ -166,12 +169,12 @@ impl Config {
         }
         if recovered {
             let profiles = import_official().unwrap_or_else(|| vec![Profile::default()]);
-            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true }, "recovered");
+            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true, language: crate::i18n::system_default() }, "recovered");
         }
         if let Some(profiles) = import_official() {
-            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true }, "imported");
+            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true, language: crate::i18n::system_default() }, "imported");
         }
-        (Config { profiles: vec![Profile::default()], active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true }, "default")
+        (Config { profiles: vec![Profile::default()], active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true, language: crate::i18n::system_default() }, "default")
     }
 
     pub fn save(&self) {

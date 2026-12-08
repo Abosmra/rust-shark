@@ -1,4 +1,5 @@
 use crate::device::{self, Device, Step};
+use crate::i18n::Lang;
 use crate::keys;
 use crate::protocol::{self, Binding, Macro, MacroEvent, Profile};
 use crate::store::{self, Config};
@@ -108,7 +109,7 @@ pub struct App {
     /// System tray state (kept alive for the app's lifetime).
     tray: Option<crate::tray::TrayState>,
     last_tray_tooltip: String,
-    tray_menu_key: (Vec<String>, usize),
+    tray_menu_key: (Vec<String>, usize, Lang),
     low_battery_warned: bool,
     /// "Start with Windows" (the Run registry value is the source of truth).
     autostart: bool,
@@ -314,9 +315,13 @@ impl App {
         let dev = Device::start(cc.egui_ctx.clone());
         let tray = {
             crate::tray::set_window(cc);
-            crate::tray::create(cc.egui_ctx.clone(), dev.clone(), &cfg.profiles, cfg.active)
+            crate::tray::create(cc.egui_ctx.clone(), dev.clone(), &cfg.profiles, cfg.active, cfg.language)
         };
-        let tray_menu_key = (cfg.profiles.iter().map(|p| p.name.clone()).collect(), cfg.active);
+        let tray_menu_key = (
+            cfg.profiles.iter().map(|p| p.name.clone()).collect(),
+            cfg.active,
+            cfg.language,
+        );
         let mut app = App {
             cfg,
             dev,
@@ -378,6 +383,10 @@ impl App {
             app.toast("Imported your macro library from the official app");
         }
         app
+    }
+
+    fn t(&self, en: &'static str) -> &'static str {
+        crate::i18n::t(self.cfg.language, en)
     }
 
     fn switch_profile(&mut self, idx: usize, send_to_mouse: bool) {
@@ -845,30 +854,34 @@ impl eframe::App for App {
             self.toast("The mouse missed a change: re-sending your settings");
         }
         let status = self.dev.snapshot();
-        if let Some(tray) = &self.tray {
-            let tip = crate::tray::format_tooltip(&status, &self.cfg.profile().name);
-            if tip != self.last_tray_tooltip {
-                tray.set_tooltip(&tip);
-                self.last_tray_tooltip = tip;
-            }
-            let key = (self.cfg.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), self.cfg.active);
-            if key != self.tray_menu_key {
-                tray.sync_menu(&self.cfg.profiles, self.cfg.active);
-                self.tray_menu_key = key;
-            }
-        }
         if self.cfg.low_battery_alert {
             match status.battery {
                 Some((1, lvl)) if lvl <= 2 => {
                     if !self.low_battery_warned {
                         self.low_battery_warned = true;
-                        self.toast("Low battery (≤20%) — connect your mouse to charge");
+                        self.toast(self.t("Low battery (≤20%) — connect your mouse to charge"));
                     }
                 }
                 Some((state, lvl)) if state == 2 || state == 3 || lvl >= 4 => {
                     self.low_battery_warned = false;
                 }
                 _ => {}
+            }
+        }
+        if let Some(tray) = &self.tray {
+            let tip = crate::tray::format_tooltip(&status, &self.cfg.profile().name, self.cfg.language);
+            if tip != self.last_tray_tooltip {
+                tray.set_tooltip(&tip);
+                self.last_tray_tooltip = tip;
+            }
+            let key = (
+                self.cfg.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+                self.cfg.active,
+                self.cfg.language,
+            );
+            if key != self.tray_menu_key {
+                tray.sync_menu(&self.cfg.profiles, self.cfg.active, self.cfg.language);
+                self.tray_menu_key = key;
             }
         }
         // tell once when retries have stopped
@@ -1067,6 +1080,7 @@ impl App {
                     ui.label(text);
                 });
                 let mut switch_to = None;
+                let profile_lbl = self.t("Profile").to_string();
                 let active_name = self.cfg.profile().name.clone();
                 let profiles_snap: Vec<(usize, String, bool)> = self
                     .cfg
@@ -1076,7 +1090,7 @@ impl App {
                     .map(|(i, p)| (i, p.name.clone(), i == self.cfg.active))
                     .collect();
                 chip(ui, |ui| {
-                    ui.label(RichText::new("Profile").color(MUTED));
+                    ui.label(RichText::new(&profile_lbl).color(MUTED));
                     ui.menu_button(RichText::new(format!("{active_name} ▾")).strong(), |ui| {
                         for (i, name, active) in &profiles_snap {
                             if ui.selectable_label(*active, name).clicked() {
@@ -1097,20 +1111,24 @@ impl App {
         ui.add_space(6.0);
         for (page, label) in PAGES {
             if page != Page::Settings {
-                self.nav_item(ui, page, label);
+                self.nav_item(ui, page, self.t(label));
             }
         }
         // Settings sits in the bottom-left corner, with the save note just above it
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if let Some(&(page, label)) = PAGES.iter().find(|p| p.0 == Page::Settings) {
-                self.nav_item(ui, page, label);
+                self.nav_item(ui, page, self.t(label));
             }
             ui.add_space(4.0);
             if let Some((tag, url)) = self.update.as_ref().and_then(|u| u.get()) {
                 ui.hyperlink_to(RichText::new(format!("Update available: {tag}")).size(12.5).color(ACCENT), url);
                 ui.add_space(2.0);
             }
-            let note = if self.cfg.auto_save { "Changes save to the mouse automatically" } else { "Auto-save is off: click Save to apply" };
+            let note = if self.cfg.auto_save {
+                self.t("Changes save to the mouse automatically")
+            } else {
+                self.t("Auto-save is off: click Save to apply")
+            };
             ui.label(RichText::new(note).size(11.5).color(MUTED));
         });
     }
@@ -1170,16 +1188,31 @@ impl App {
 
     // ---------------------------------------------------------------- Settings
     fn page_settings(&mut self, ui: &mut Ui) {
-        ui.heading("Settings");
+        ui.heading(self.t("Settings"));
         ui.add_space(4.0);
-        card(ui, "Your mouse", |ui| {
-            setting_row(ui, "Mouse color", "Which X6 the pictures show", |ui| {
+        let mouse_card = self.t("Your mouse").to_string();
+        let mouse_color = self.t("Mouse color").to_string();
+        let mouse_hint = self.t("Which X6 the pictures show").to_string();
+        let black_lbl = self.t("Black").to_string();
+        let white_lbl = self.t("White").to_string();
+        let lang_lbl = self.t("Language").to_string();
+        let lang_hint = self.t("Interface language").to_string();
+        card(ui, &mouse_card, |ui| {
+            setting_row(ui, &mouse_color, &mouse_hint, |ui| {
                 let mut black = self.cfg.black_mouse;
                 // right-to-left row: options listed in reverse so they read White | Black
-                if segmented(ui, &mut black, &[(true, "Black"), (false, "White")]) {
+                if segmented(ui, &mut black, &[(true, black_lbl.as_str()), (false, white_lbl.as_str())]) {
                     self.cfg.black_mouse = black;
                     self.cfg.save();
                     self.mouse_tex = load_mouse_texture(ui.ctx(), black);
+                }
+            });
+            ui.separator();
+            setting_row(ui, &lang_lbl, &lang_hint, |ui| {
+                let mut lang = self.cfg.language;
+                if segmented(ui, &mut lang, &[(Lang::Pt, "Português"), (Lang::En, "English")]) {
+                    self.cfg.language = lang;
+                    self.cfg.save();
                 }
             });
         });
@@ -2864,7 +2897,9 @@ impl App {
                     ui.add_space(18.0);
                     ui.separator();
                     ui.add_space(12.0);
-                    setting_row(ui, "Low battery warning", "Show a warning when battery drops to 20% or below", |ui| {
+                    let low_lbl = self.t("Low battery warning").to_string();
+                    let low_hint = self.t("Show a warning when battery drops to 20% or below").to_string();
+                    setting_row(ui, &low_lbl, &low_hint, |ui| {
                         let mut on = self.cfg.low_battery_alert;
                         if toggle(ui, &mut on).changed() {
                             self.cfg.low_battery_alert = on;
@@ -2945,8 +2980,12 @@ impl App {
                 }
             });
             ui.separator();
-            setting_row(ui, "Export / Import profile", "Save the active profile as JSON or load one from disk", |ui| {
-                if ui.button("Import…").clicked() {
+            let exp_imp_lbl = self.t("Export / Import profile").to_string();
+            let exp_imp_hint = self.t("Save the active profile as JSON or load one from disk").to_string();
+            let exp_btn = self.t("Export…").to_string();
+            let imp_btn = self.t("Import…").to_string();
+            setting_row(ui, &exp_imp_lbl, &exp_imp_hint, |ui| {
+                if ui.button(&imp_btn).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark profile", &["json"]).pick_file() {
                         match store::import_profile(&path) {
                             Ok(p) => {
@@ -2956,15 +2995,19 @@ impl App {
                                 self.cfg.save();
                                 self.toast(format!("Imported “{name}”"));
                             }
-                            Err(_) => self.toast("That file isn't a valid Rust Shark profile"),
+                            Err(_) => self.toast(self.t("That file isn't a valid Rust Shark profile")),
                         }
                     }
                 }
-                if ui.button("Export…").clicked() {
+                if ui.button(&exp_btn).clicked() {
                     let p = self.cfg.profile();
                     let fname = format!("{}.json", p.name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"));
                     if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark profile", &["json"]).set_file_name(&fname).save_file() {
-                        let msg = if store::export_profile(&path, p).is_ok() { "Profile exported" } else { "Couldn't save the file" };
+                        let msg = if store::export_profile(&path, p).is_ok() {
+                            self.t("Profile exported")
+                        } else {
+                            self.t("Couldn't save the file")
+                        };
                         self.toast(msg);
                     }
                 }

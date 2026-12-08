@@ -4,6 +4,7 @@
 //! invisible it stops running frames, so it couldn't bring itself back.
 
 use crate::device::Device;
+use crate::i18n::{t, Lang};
 use crate::protocol::Profile;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -43,11 +44,11 @@ pub struct TrayState {
 }
 
 impl TrayState {
-    pub fn sync_menu(&self, profiles: &[Profile], active: usize) {
+    pub fn sync_menu(&self, profiles: &[Profile], active: usize, lang: Lang) {
         if let Ok(mut snap) = self.profiles_snap.lock() {
             *snap = profiles.to_vec();
         }
-        let (menu, map) = build_menu(profiles, active);
+        let (menu, map) = build_menu(profiles, active, lang);
         if let Ok(mut m) = self.menu_map.lock() {
             *m = map;
         }
@@ -98,11 +99,11 @@ pub fn show() {
     }
 }
 
-fn build_menu(profiles: &[Profile], active: usize) -> (Menu, HashMap<MenuId, MenuAction>) {
+fn build_menu(profiles: &[Profile], active: usize, lang: Lang) -> (Menu, HashMap<MenuId, MenuAction>) {
     let menu = Menu::new();
     let mut map = HashMap::new();
 
-    let open = MenuItem::new("Open Rust Shark", true, None);
+    let open = MenuItem::new(t(lang, "Open Rust Shark"), true, None);
     map.insert(open.id().clone(), MenuAction::Open);
     let _ = menu.append(&open);
 
@@ -116,7 +117,7 @@ fn build_menu(profiles: &[Profile], active: usize) -> (Menu, HashMap<MenuId, Men
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
-    let quit = MenuItem::new("Quit", true, None);
+    let quit = MenuItem::new(t(lang, "Quit"), true, None);
     map.insert(quit.id().clone(), MenuAction::Quit);
     let _ = menu.append(&quit);
 
@@ -129,6 +130,7 @@ pub fn create(
     dev: Device,
     profiles: &[Profile],
     active: usize,
+    lang: Lang,
 ) -> Option<TrayState> {
     let img = image::load_from_memory(crate::LOGO_PNG)
         .ok()?
@@ -137,7 +139,7 @@ pub fn create(
     let (w, h) = img.dimensions();
     let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()?;
 
-    let (menu, initial_map) = build_menu(profiles, active);
+    let (menu, initial_map) = build_menu(profiles, active, lang);
     let menu_map = Arc::new(Mutex::new(initial_map));
     let profiles_snap = Arc::new(Mutex::new(profiles.to_vec()));
     let (tx, rx) = mpsc::channel();
@@ -217,21 +219,21 @@ pub fn create(
     })
 }
 
-pub fn format_tooltip(st: &crate::device::Status, profile_name: &str) -> String {
+pub fn format_tooltip(st: &crate::device::Status, profile_name: &str, lang: Lang) -> String {
     if !st.connected {
-        return "Rust Shark · Not connected".to_string();
+        return format!("Rust Shark · {}", t(lang, "Not connected"));
     }
     let link = if st.wired { "USB" } else { "2.4G" };
     match st.battery {
         Some((3, level)) => {
             let pct = level.min(10) as u32 * 10;
-            format!("Rust Shark · Charging {pct}% ({link}) · {profile_name}")
+            format!("Rust Shark · {} {pct}% ({link}) · {profile_name}", t(lang, "Charging"))
         }
         Some((_, level)) => {
             let pct = level.min(10) as u32 * 10;
             format!("Rust Shark · {pct}% ({link}) · {profile_name}")
         }
-        None => format!("Rust Shark · Connected · {link} · {profile_name}"),
+        None => format!("Rust Shark · {} · {profile_name}", t(lang, if st.wired { "Connected · USB" } else { "Connected · 2.4G" })),
     }
 }
 
@@ -287,17 +289,18 @@ mod tests {
     use crate::device::Status;
 
     #[test]
-    fn tooltip_formats_states() {
+    fn tooltip_formats_states_in_en_and_pt() {
         let mut st = Status::default();
-        assert_eq!(format_tooltip(&st, "Default"), "Rust Shark · Not connected");
+        assert_eq!(format_tooltip(&st, "Default", Lang::En), "Rust Shark · Not connected");
+        assert_eq!(format_tooltip(&st, "Default", Lang::Pt), "Rust Shark · Desconectado");
 
         st.connected = true;
         st.wired = false;
         st.battery = Some((1, 8));
-        assert_eq!(format_tooltip(&st, "Gaming"), "Rust Shark · 80% (2.4G) · Gaming");
+        assert_eq!(format_tooltip(&st, "Gaming", Lang::En), "Rust Shark · 80% (2.4G) · Gaming");
 
         st.wired = true;
         st.battery = Some((3, 9));
-        assert_eq!(format_tooltip(&st, "Work"), "Rust Shark · Charging 90% (USB) · Work");
+        assert_eq!(format_tooltip(&st, "Work", Lang::Pt), "Rust Shark · Carregando 90% (USB) · Work");
     }
 }
