@@ -4,6 +4,7 @@ mod device;
 mod icons_data;
 mod keys;
 mod protocol;
+mod single_instance;
 mod store;
 mod tray;
 mod ui;
@@ -93,6 +94,14 @@ fn main() -> eframe::Result<()> {
         resend();
         return Ok(());
     }
+    let _single_instance = if std::env::var_os("SHARK_OFFLINE").is_none() {
+        match single_instance::acquire() {
+            single_instance::Lock::AlreadyRunning => return Ok(()),
+            lock => Some(lock),
+        }
+    } else {
+        None
+    };
     // started by Windows (Run key) with "start minimized" on: open straight into the tray
     let hidden = args.iter().any(|a| a == "--autostart") && store::start_minimized_setting();
     // reopen where it was last left (unless a test size is forced, or that spot is off-screen now)
