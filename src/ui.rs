@@ -2077,7 +2077,7 @@ impl App {
         let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark macro", &["json"]).pick_file() else { return };
         match std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Macro>(&s).ok()) {
             Some(mut m) => {
-                m.events.truncate(protocol::MAX_MACRO_EVENTS);
+                m.sanitize();
                 let name = m.name.clone();
                 self.p().macros.push(m);
                 self.sel_macro = self.cfg.profile().macros.len() - 1;
@@ -2810,6 +2810,7 @@ impl App {
                 if ui.button("Duplicate").clicked() {
                     let mut p = self.cfg.profile().clone();
                     p.name = format!("{} copy", p.name);
+                    p.sanitize();
                     self.cfg.profiles.push(p);
                     self.cfg.save();
                 }
@@ -2852,6 +2853,7 @@ impl App {
                             let n = ps.len();
                             self.cfg.profiles.extend(ps.into_iter().map(|mut p| {
                                 p.name = format!("{} (imported)", p.name);
+                                p.sanitize();
                                 p
                             }));
                             self.cfg.save();
