@@ -2848,6 +2848,31 @@ impl App {
                 }
             });
             ui.separator();
+            setting_row(ui, "Export / Import profile", "Save the active profile as JSON or load one from disk", |ui| {
+                if ui.button("Import…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark profile", &["json"]).pick_file() {
+                        match store::import_profile(&path) {
+                            Ok(p) => {
+                                self.cfg.snapshot("import");
+                                let name = p.name.clone();
+                                self.cfg.profiles.push(p);
+                                self.cfg.save();
+                                self.toast(format!("Imported “{name}”"));
+                            }
+                            Err(_) => self.toast("That file isn't a valid Rust Shark profile"),
+                        }
+                    }
+                }
+                if ui.button("Export…").clicked() {
+                    let p = self.cfg.profile();
+                    let fname = format!("{}.json", p.name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"));
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark profile", &["json"]).set_file_name(&fname).save_file() {
+                        let msg = if store::export_profile(&path, p).is_ok() { "Profile exported" } else { "Couldn't save the file" };
+                        self.toast(msg);
+                    }
+                }
+            });
+            ui.separator();
             setting_row(ui, "Import from official app", "Adds the profiles saved by the Attack Shark software", |ui| {
                 if ui.button("Import").clicked() {
                     match store::import_official() {

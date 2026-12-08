@@ -375,6 +375,19 @@ pub fn import_official() -> Option<Vec<Profile>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+pub fn export_profile(path: &std::path::Path, profile: &Profile) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(profile)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, json)
+}
+
+pub fn import_profile(path: &std::path::Path) -> Result<Profile, String> {
+    let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut p: Profile = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    p.sanitize();
+    Ok(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +400,20 @@ mod tests {
         let p = read_profile(&buf, 0);
         assert_eq!(p.name, "Profile");
         assert_eq!(p.polling, 8);
+    }
+
+    #[test]
+    fn profile_export_import_roundtrip_and_sanitize() {
+        let dir = std::env::temp_dir().join(format!("rust-shark-pr-profile-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profile.json");
+        let mut p = Profile::default();
+        p.name = "  My Gaming Profile With Extra Long Name  ".into();
+        p.polling = 77; // invalid, should sanitize to 1
+        export_profile(&path, &p).unwrap();
+        let loaded = import_profile(&path).unwrap();
+        assert_eq!(loaded.name.chars().count(), 24);
+        assert_eq!(loaded.polling, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
