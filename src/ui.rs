@@ -2400,26 +2400,29 @@ impl App {
                     }
                     let has = has && !sel_d; // move applies to actions
                     if ui.add_enabled(has && sel != Some(0), egui::Button::new("▲")).on_hover_text("Move up").clicked() {
-                        let i = sel.unwrap();
-                        m.events.swap(i, i - 1);
-                        self.sel_event = Some(i - 1);
+                        if let Some(i) = sel {
+                            m.events.swap(i, i - 1);
+                            self.sel_event = Some(i - 1);
+                        }
                     }
                     if ui.add_enabled(has && sel.is_some_and(|i| i + 1 < m.events.len()), egui::Button::new("▼")).on_hover_text("Move down").clicked() {
-                        let i = sel.unwrap();
-                        m.events.swap(i, i + 1);
-                        self.sel_event = Some(i + 1);
+                        if let Some(i) = sel {
+                            m.events.swap(i, i + 1);
+                            self.sel_event = Some(i + 1);
+                        }
                     }
                     if ui.add_enabled(sel.is_some(), egui::Button::new("Delete")).clicked() {
-                        let i = sel.unwrap();
-                        if sel_d {
-                            // deleting a delay: the action stays, its wait goes to 0
-                            m.events[i].delay_ms = 0;
-                            self.sel_delay = false;
-                        } else {
-                            m.events.remove(i);
-                            self.sel_event = if m.events.is_empty() { None } else { Some(i.min(m.events.len() - 1)) };
+                        if let Some(i) = sel {
+                            if sel_d {
+                                // deleting a delay: the action stays, its wait goes to 0
+                                m.events[i].delay_ms = 0;
+                                self.sel_delay = false;
+                            } else {
+                                m.events.remove(i);
+                                self.sel_event = if m.events.is_empty() { None } else { Some(i.min(m.events.len() - 1)) };
+                            }
+                            self.editing_event = false;
                         }
-                        self.editing_event = false;
                     }
                 });
                 if let (Some(i), true, false) = (sel, self.editing_event, sel_d) {
