@@ -1,4 +1,4 @@
-use crate::device::{Device, Step};
+use crate::device::{self, Device, Step};
 use crate::keys;
 use crate::protocol::{self, Binding, Macro, MacroEvent, Profile};
 use crate::store::{self, Config};
@@ -415,18 +415,10 @@ impl App {
             return;
         }
         let p = self.cfg.profile().clone();
-        let mut steps = Vec::new();
-        if self.dirty.contains(&Dirty::Full) {
-            steps.push(Step::Packet(protocol::pkt_begin()));
-            steps.push(Step::Pause(500));
-            steps.push(Step::Packet(protocol::pkt_dpi(&p)));
-            steps.push(Step::Packet(protocol::pkt_light_power(&p)));
-            steps.push(Step::Packet(protocol::pkt_polling(&p)));
-            steps.push(Step::Packet(protocol::pkt_buttons(&p)));
-            for (_, chunks) in protocol::all_macro_uploads(&p) {
-                steps.push(Step::Macro(chunks));
-            }
+        let steps = if self.dirty.contains(&Dirty::Full) {
+            device::full_profile_steps(&p)
         } else {
+            let mut steps = Vec::new();
             for d in &self.dirty {
                 match d {
                     Dirty::Dpi => steps.push(Step::Packet(protocol::pkt_dpi(&p))),
@@ -441,7 +433,8 @@ impl App {
                     Dirty::Full => {}
                 }
             }
-        }
+            steps
+        };
         self.dirty.clear();
         self.dev.send(steps);
         self.cfg.save();
@@ -969,6 +962,7 @@ impl eframe::App for App {
         if !self.cfg.auto_save && !self.dirty.is_empty() {
             self.discard_pending();
         }
+        self.dev.shutdown();
     }
 }
 
@@ -2083,7 +2077,7 @@ impl App {
         let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark macro", &["json"]).pick_file() else { return };
         match std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Macro>(&s).ok()) {
             Some(mut m) => {
-                m.events.truncate(protocol::MAX_MACRO_EVENTS);
+                m.sanitize();
                 let name = m.name.clone();
                 self.p().macros.push(m);
                 self.sel_macro = self.cfg.profile().macros.len() - 1;
@@ -2406,26 +2400,29 @@ impl App {
                     }
                     let has = has && !sel_d; // move applies to actions
                     if ui.add_enabled(has && sel != Some(0), egui::Button::new("▲")).on_hover_text("Move up").clicked() {
-                        let i = sel.unwrap();
-                        m.events.swap(i, i - 1);
-                        self.sel_event = Some(i - 1);
+                        if let Some(i) = sel {
+                            m.events.swap(i, i - 1);
+                            self.sel_event = Some(i - 1);
+                        }
                     }
                     if ui.add_enabled(has && sel.is_some_and(|i| i + 1 < m.events.len()), egui::Button::new("▼")).on_hover_text("Move down").clicked() {
-                        let i = sel.unwrap();
-                        m.events.swap(i, i + 1);
-                        self.sel_event = Some(i + 1);
+                        if let Some(i) = sel {
+                            m.events.swap(i, i + 1);
+                            self.sel_event = Some(i + 1);
+                        }
                     }
                     if ui.add_enabled(sel.is_some(), egui::Button::new("Delete")).clicked() {
-                        let i = sel.unwrap();
-                        if sel_d {
-                            // deleting a delay: the action stays, its wait goes to 0
-                            m.events[i].delay_ms = 0;
-                            self.sel_delay = false;
-                        } else {
-                            m.events.remove(i);
-                            self.sel_event = if m.events.is_empty() { None } else { Some(i.min(m.events.len() - 1)) };
+                        if let Some(i) = sel {
+                            if sel_d {
+                                // deleting a delay: the action stays, its wait goes to 0
+                                m.events[i].delay_ms = 0;
+                                self.sel_delay = false;
+                            } else {
+                                m.events.remove(i);
+                                self.sel_event = if m.events.is_empty() { None } else { Some(i.min(m.events.len() - 1)) };
+                            }
+                            self.editing_event = false;
                         }
-                        self.editing_event = false;
                     }
                 });
                 if let (Some(i), true, false) = (sel, self.editing_event, sel_d) {
@@ -2816,6 +2813,7 @@ impl App {
                 if ui.button("Duplicate").clicked() {
                     let mut p = self.cfg.profile().clone();
                     p.name = format!("{} copy", p.name);
+                    p.sanitize();
                     self.cfg.profiles.push(p);
                     self.cfg.save();
                 }
@@ -2858,6 +2856,7 @@ impl App {
                             let n = ps.len();
                             self.cfg.profiles.extend(ps.into_iter().map(|mut p| {
                                 p.name = format!("{} (imported)", p.name);
+                                p.sanitize();
                                 p
                             }));
                             self.cfg.save();

@@ -43,22 +43,12 @@ fn resend() {
     while t.elapsed().as_secs() < 6 && !dev.snapshot().connected {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let mut steps = vec![
-        device::Step::Packet(protocol::pkt_begin()),
-        device::Step::Pause(500),
-        device::Step::Packet(protocol::pkt_dpi(p)),
-        device::Step::Packet(protocol::pkt_light_power(p)),
-        device::Step::Packet(protocol::pkt_polling(p)),
-        device::Step::Packet(protocol::pkt_buttons(p)),
-    ];
-    for (_, chunks) in protocol::all_macro_uploads(p) {
-        steps.push(device::Step::Macro(chunks));
-    }
-    dev.send(steps);
+    dev.send(device::full_profile_steps(p));
     let t = std::time::Instant::now();
     while t.elapsed().as_secs() < 20 && dev.snapshot().pending_jobs > 0 {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    dev.shutdown();
 }
 
 /// The rusted shark-fin logo, embedded in the binary.
