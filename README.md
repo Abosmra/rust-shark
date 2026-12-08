@@ -28,12 +28,19 @@ service, and it starts instantly.
 - **Lighting**: effects, color, brightness and speed
 - **Power**: sleep and deep-sleep timers, battery level
 - **Sensor**: key response time, ripple control, angle snap, motion sync
-- **Profiles**: multiple profiles, imported from the official app on first run
+- **Profiles**: multiple profiles, imported from the official app on first run; switch from
+  the top bar or the tray menu; export/import a single profile as JSON
 - **Auto-save** or an explicit Save / Reset bar; every write is confirmed by the mouse and
   retried if it's missed (e.g. while the mouse sleeps)
 - **DPI indicator**: blink, static or off when you change DPI (a firmware option the
   official app doesn't expose)
-- **System tray**: close to tray, start with Windows, start minimized
+- **System tray**: close to tray, start with Windows, start minimized; the tooltip shows
+  battery, connection and the active profile
+- **Low-battery warning** at 20% or below (can be turned off)
+- **Languages**: English and Portuguese (Brazil), picked from the Windows language and
+  switchable in Settings (the Portuguese translation is partial)
+- **One instance**: opening Rust Shark again brings up the running window instead of a
+  second copy fighting over the receiver
 - **Backups**: save or restore everything as one file; automatic backups at startup and
   before anything is deleted, reset, imported or restored (last 20 kept, can be turned off)
 - **Safe by default**: deleting or resetting asks first, and Rust Shark never sends the
@@ -93,7 +100,9 @@ git push origin v1.2.0
 | `src/device.rs` | HID connection, background writer thread, status reports (battery, DPI changes) |
 | `src/store.rs` | Config file, import from the official app's `pro.data` / `macro.data` |
 | `src/keys.rs` | Button functions, key codes and names |
-| `src/tray.rs` | System tray icon, start with Windows |
+| `src/tray.rs` | System tray icon and menu (profile switching), start with Windows |
+| `src/single_instance.rs` | Keeps a second copy from starting |
+| `src/i18n.rs` | English / Portuguese (Brazil) strings |
 | `src/update.rs` | The startup check for a newer GitHub release |
 | `src/ui.rs` | The egui interface |
 | `tools/` | Scripts that generate the logo and the embedded icon data |
