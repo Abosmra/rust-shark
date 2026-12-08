@@ -62,6 +62,7 @@ fn lock_status(st: &Mutex<Status>) -> MutexGuard<'_, Status> {
     st.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone)]
 pub struct Device {
     tx: mpsc::Sender<Vec<Step>>,
     pub status: Arc<Mutex<Status>>,
