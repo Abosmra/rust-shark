@@ -1,4 +1,4 @@
-use crate::device::{Device, Step};
+use crate::device::{self, Device, Step};
 use crate::keys;
 use crate::protocol::{self, Binding, Macro, MacroEvent, Profile};
 use crate::store::{self, Config};
@@ -415,18 +415,10 @@ impl App {
             return;
         }
         let p = self.cfg.profile().clone();
-        let mut steps = Vec::new();
-        if self.dirty.contains(&Dirty::Full) {
-            steps.push(Step::Packet(protocol::pkt_begin()));
-            steps.push(Step::Pause(500));
-            steps.push(Step::Packet(protocol::pkt_dpi(&p)));
-            steps.push(Step::Packet(protocol::pkt_light_power(&p)));
-            steps.push(Step::Packet(protocol::pkt_polling(&p)));
-            steps.push(Step::Packet(protocol::pkt_buttons(&p)));
-            for (_, chunks) in protocol::all_macro_uploads(&p) {
-                steps.push(Step::Macro(chunks));
-            }
+        let steps = if self.dirty.contains(&Dirty::Full) {
+            device::full_profile_steps(&p)
         } else {
+            let mut steps = Vec::new();
             for d in &self.dirty {
                 match d {
                     Dirty::Dpi => steps.push(Step::Packet(protocol::pkt_dpi(&p))),
@@ -441,7 +433,8 @@ impl App {
                     Dirty::Full => {}
                 }
             }
-        }
+            steps
+        };
         self.dirty.clear();
         self.dev.send(steps);
         self.cfg.save();
@@ -969,6 +962,7 @@ impl eframe::App for App {
         if !self.cfg.auto_save && !self.dirty.is_empty() {
             self.discard_pending();
         }
+        self.dev.shutdown();
     }
 }
 
