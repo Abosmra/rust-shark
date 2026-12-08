@@ -6,6 +6,7 @@
 use crate::device::Device;
 use crate::i18n::{t, Lang};
 use crate::protocol::Profile;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -21,6 +22,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
 static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The tray icon, its profile check items and the menu language, for the menu
+    /// handler to update while the window is hidden (egui runs no frames then).
+    /// Menu events arrive on the UI thread, which built these.
+    static LIVE: RefCell<(Option<TrayIcon>, Vec<CheckMenuItem>, Option<Lang>)> = const { RefCell::new((None, Vec::new(), None)) };
+}
+
+/// Tick only the active profile (a click toggles a check item on its own).
+fn set_checked(active: usize) {
+    LIVE.with(|l| {
+        for (i, item) in l.borrow().1.iter().enumerate() {
+            item.set_checked(i == active);
+        }
+    });
+}
 
 const TRAY_GUID: u128 = 0x7a9e_4c21_8b3d_4f12_a6e5_91c3_0b4d_8e72;
 
@@ -53,6 +70,15 @@ impl TrayState {
             *m = map;
         }
         self.icon.set_menu(Some(Box::new(menu)));
+    }
+
+    /// Keep the profiles a hidden-window switch sends in step with edits.
+    pub fn update_profiles(&self, profiles: &[Profile]) {
+        if let Ok(mut snap) = self.profiles_snap.lock() {
+            if snap.as_slice() != profiles {
+                *snap = profiles.to_vec();
+            }
+        }
     }
 
     pub fn set_tooltip(&self, text: &str) {
@@ -107,14 +133,21 @@ fn build_menu(profiles: &[Profile], active: usize, lang: Lang) -> (Menu, HashMap
     map.insert(open.id().clone(), MenuAction::Open);
     let _ = menu.append(&open);
 
+    let mut checks = Vec::new();
     if !profiles.is_empty() {
         let _ = menu.append(&PredefinedMenuItem::separator());
         for (i, p) in profiles.iter().enumerate() {
             let item = CheckMenuItem::new(&p.name, true, i == active, None);
             map.insert(item.id().clone(), MenuAction::Profile(i));
             let _ = menu.append(&item);
+            checks.push(item);
         }
     }
+    LIVE.with(|l| {
+        let mut l = l.borrow_mut();
+        l.1 = checks;
+        l.2 = Some(lang);
+    });
 
     let _ = menu.append(&PredefinedMenuItem::separator());
     let quit = MenuItem::new(t(lang, "Quit"), true, None);
@@ -168,6 +201,7 @@ pub fn create(
                 ctx.request_repaint();
             }
             Some(MenuAction::Profile(idx)) => {
+                set_checked(idx);
                 if is_window_visible() {
                     let _ = tx.send(TrayCmd::SwitchProfile {
                         idx,
@@ -175,7 +209,16 @@ pub fn create(
                     });
                     ctx.request_repaint();
                 } else if let Some(p) = snap_ref.lock().ok().and_then(|s| s.get(idx).cloned()) {
+                    // The app runs no frames while hidden, so it won't see this until the
+                    // window is shown: save the choice and refresh the tray right here.
                     dev.send(crate::device::full_profile_steps(&p));
+                    crate::store::save_active(idx);
+                    LIVE.with(|l| {
+                        let l = l.borrow();
+                        if let (Some(icon), Some(lang)) = (&l.0, l.2) {
+                            let _ = icon.set_tooltip(Some(format_tooltip(&dev.snapshot(), &p.name, lang)));
+                        }
+                    });
                     let _ = tx.send(TrayCmd::SwitchProfile {
                         idx,
                         already_sent: true,
@@ -210,6 +253,7 @@ pub fn create(
         .with_menu_on_left_click(false)
         .build()
         .ok()?;
+    LIVE.with(|l| l.borrow_mut().0 = Some(tray_icon.clone()));
 
     Some(TrayState {
         icon: tray_icon,

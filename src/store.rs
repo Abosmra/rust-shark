@@ -54,6 +54,24 @@ pub fn saved_window() -> Option<[f32; 4]> {
     serde_json::from_value(v.get("window")?.clone()).ok()
 }
 
+/// Save only which profile is active, leaving the rest of the file as it is
+/// (for the tray, which switches profiles while the app isn't running frames).
+pub fn save_active(idx: usize) {
+    let p = config_path();
+    let Ok(s) = std::fs::read_to_string(&p) else { return };
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&s) else { return };
+    if idx >= v["profiles"].as_array().map_or(0, |a| a.len()) {
+        return;
+    }
+    v["active"] = idx.into();
+    if let Ok(out) = serde_json::to_string_pretty(&v) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
 /// `start_minimized` without loading (and possibly importing/migrating) the whole config.
 pub fn start_minimized_setting() -> bool {
     std::fs::read_to_string(config_path())

@@ -389,6 +389,24 @@ impl App {
         crate::i18n::t(self.cfg.language, en)
     }
 
+    /// Apply what the tray menu asked for; true if it asked to quit.
+    fn take_tray_cmds(&mut self) -> bool {
+        let mut cmds = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Ok(cmd) = tray.rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        let mut quit = false;
+        for cmd in cmds {
+            match cmd {
+                TrayCmd::SwitchProfile { idx, already_sent } => self.switch_profile(idx, !already_sent),
+                TrayCmd::Quit => quit = true,
+            }
+        }
+        quit
+    }
+
     fn switch_profile(&mut self, idx: usize, send_to_mouse: bool) {
         if idx >= self.cfg.profiles.len() || idx == self.cfg.active {
             return;
@@ -788,21 +806,8 @@ fn shortcut_label(mods: u8, key: u8) -> String {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut tray_cmds = Vec::new();
-        if let Some(tray) = &self.tray {
-            while let Ok(cmd) = tray.rx.try_recv() {
-                tray_cmds.push(cmd);
-            }
-        }
-        for cmd in tray_cmds {
-            match cmd {
-                TrayCmd::SwitchProfile { idx, already_sent } => {
-                    self.switch_profile(idx, !already_sent);
-                }
-                TrayCmd::Quit => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
+        if self.take_tray_cmds() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         // remember where the window is, saved once it has stopped moving for a second
@@ -879,6 +884,7 @@ impl eframe::App for App {
                 self.cfg.active,
                 self.cfg.language,
             );
+            tray.update_profiles(&self.cfg.profiles);
             if key != self.tray_menu_key {
                 tray.sync_menu(&self.cfg.profiles, self.cfg.active, self.cfg.language);
                 self.tray_menu_key = key;
@@ -1044,6 +1050,8 @@ impl eframe::App for App {
     /// Closing with unsaved changes (auto-save off): keep what the mouse has,
     /// so the saved settings always match the mouse.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // a profile picked from the tray while hidden, not yet seen by a frame
+        self.take_tray_cmds();
         if !self.cfg.auto_save && !self.dirty.is_empty() {
             self.discard_pending();
         }

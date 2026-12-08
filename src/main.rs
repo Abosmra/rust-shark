@@ -184,6 +184,27 @@ mod recovery_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A tray switch while hidden saves only the active profile, and ignores bad indexes.
+    #[test]
+    fn tray_switch_saves_active_only() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rust-shark-active-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("SHARK_CONFIG", dir.join("config.json"));
+        let (mut cfg, _) = crate::store::Config::load();
+        cfg.profiles.push(crate::protocol::Profile { name: "Second".into(), ..cfg.profile().clone() });
+        cfg.save();
+        crate::store::save_active(1);
+        let (back, _) = crate::store::Config::load();
+        crate::store::save_active(9);
+        let (still, _) = crate::store::Config::load();
+        std::env::remove_var("SHARK_CONFIG");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back.active, 1);
+        assert_eq!(back.profiles, cfg.profiles);
+        assert_eq!(still.active, 1);
+    }
+
     /// Over-long macros: every slot is counted, but the upload stays a valid 50-slot block.
     #[test]
     fn long_macro_is_counted_then_cut() {
