@@ -188,14 +188,15 @@ impl Profile {
         if self.dpi_mask == 0 {
             self.dpi_mask = 0x3F;
         }
+        let levels = self.dpi_levels();
+        self.dpi_mask = ((1u16 << levels) - 1) as u8;
         for i in 0..8 {
             self.dpi_units[i] = self.dpi_units[i].min(520);
             if (self.dpi_mask & (1 << i)) != 0 && self.dpi_units[i] == 0 {
                 self.dpi_units[i] = 16;
             }
         }
-        let levels = self.dpi_levels() as u8;
-        if self.active_dpi >= levels {
+        if self.active_dpi as usize >= levels {
             self.active_dpi = 0;
         }
         self.dpi_indicator = self.dpi_indicator.clamp(1, 3);
@@ -605,5 +606,19 @@ mod tests {
         assert_eq!(p.macros[0].events.len(), MAX_MACRO_EVENTS);
         assert_eq!(p.macros[0].repeat, 2);
         assert_eq!(p.macros[0].loops, 1);
+    }
+
+    #[test]
+    fn sanitize_normalizes_non_contiguous_dpi_mask() {
+        let mut p = Profile {
+            dpi_mask: 0x80,
+            dpi_units: [0; 8],
+            active_dpi: 7,
+            ..Profile::default()
+        };
+        p.sanitize();
+        assert_eq!(p.dpi_mask, 0x01);
+        assert_eq!(p.dpi_units[0], 16);
+        assert_eq!(p.active_dpi, 0);
     }
 }

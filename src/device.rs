@@ -101,8 +101,10 @@ impl Device {
         if steps.is_empty() {
             return;
         }
-        lock_status(&self.status).pending_jobs += 1;
-        let _ = self.tx.send(steps);
+        let mut s = lock_status(&self.status);
+        if self.tx.send(steps).is_ok() {
+            s.pending_jobs += 1;
+        }
     }
 
     pub fn snapshot(&self) -> Status {
@@ -275,6 +277,7 @@ impl Conn {
     /// One write, then wait up to `ms` for its reply. None = USB failure;
     /// Some(None) = no reply; Some(Some(ok)) = accepted / rejected.
     fn write_wait(&mut self, data: &[u8], ms: u64, st: &Mutex<Status>, ctx: &egui::Context) -> Option<Option<bool>> {
+        let &report_id = data.first()?;
         self.ack = None;
         if !self.feature.set(data) {
             return None;
@@ -285,7 +288,7 @@ impl Conn {
                 return None;
             }
             if let Some((ok, report)) = self.ack {
-                if report == data[0] {
+                if report == report_id {
                     return Some(Some(ok));
                 }
             }
@@ -320,11 +323,11 @@ fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Cont
         Err(_) => return,
     };
     let mut conn: Option<Conn> = None;
-    let mut last_try = Instant::now() - Duration::from_secs(60);
+    let mut last_try: Option<Instant> = None;
 
     loop {
-        if conn.is_none() && last_try.elapsed() > Duration::from_secs(2) {
-            last_try = Instant::now();
+        if conn.is_none() && last_try.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            last_try = Some(Instant::now());
             conn = connect(&mut api);
             let mut s = lock_status(&st);
             s.connected = conn.is_some();
@@ -382,6 +385,7 @@ fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Cont
                 s.no_reply_streak = if result == Sent::NoReply { s.no_reply_streak + 1 } else { 0 };
                 if lost {
                     s.connected = false;
+                    s.battery = None;
                 }
                 ctx.request_repaint();
                 continue;
@@ -402,5 +406,23 @@ fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Cont
             }
             None => std::thread::sleep(Duration::from_millis(200)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_on_closed_channel_does_not_leak_pending_jobs() {
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        let dev = Device {
+            tx,
+            status: Arc::new(Mutex::new(Status::default())),
+            finished: Arc::new(AtomicBool::new(true)),
+        };
+        dev.send(vec![Step::Pause(1)]);
+        assert_eq!(dev.snapshot().pending_jobs, 0);
     }
 }

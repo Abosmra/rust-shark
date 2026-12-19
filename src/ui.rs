@@ -94,7 +94,7 @@ pub struct App {
     /// A backup picked to restore, waiting for the confirm dialog.
     restore: Option<Box<Config>>,
     /// Automatic backups as last listed, and when (the folder is re-read at most once a second).
-    backups: (Instant, Vec<store::Backup>),
+    backups: (Option<Instant>, Vec<store::Backup>),
     told_no_reply: bool,
     editing_event: bool,
     macro_search: String,
@@ -244,7 +244,7 @@ fn load_gear(ctx: &egui::Context) -> Vec<(egui::TextureHandle, f64)> {
 /// save banner (danger on the left, safe Cancel on the right and highlighted), so a
 /// reflex click on the usual spot cancels instead of deleting.
 /// `Some(true)` = confirmed, `Some(false)` = cancelled, `None` = still open.
-fn confirm_modal(ctx: &egui::Context, title: &str, body: &str, yes: &str) -> Option<bool> {
+fn confirm_modal(ctx: &egui::Context, lang: Lang, title: &str, body: &str, yes: &str) -> Option<bool> {
     let mut answer = None;
     let frame = egui::Frame::new()
         .fill(PANEL)
@@ -273,7 +273,7 @@ fn confirm_modal(ctx: &egui::Context, title: &str, body: &str, yes: &str) -> Opt
                 if ui.add(danger).clicked() {
                     answer = Some(true);
                 }
-                let cancel = egui::Button::new(RichText::new("Cancel").color(Color32::WHITE).strong())
+                let cancel = egui::Button::new(RichText::new(crate::i18n::t(lang, "Cancel")).color(Color32::WHITE).strong())
                     .fill(ACCENT)
                     .corner_radius(CornerRadius::same(10))
                     .min_size(size);
@@ -339,7 +339,7 @@ impl App {
             confirm: None,
             profile_confirm: None,
             restore: None,
-            backups: (Instant::now() - Duration::from_secs(5), Vec::new()),
+            backups: (None, Vec::new()),
             told_no_reply: false,
             editing_event: false,
             macro_search: String::new(),
@@ -376,11 +376,11 @@ impl App {
         }
         if how == "imported" {
             app.cfg.save();
-            app.toast("Imported your settings from the official app");
+            app.toast(app.t("Imported your settings from the official app"));
         } else if how == "recovered" {
-            app.toast("Your settings file couldn't be read; kept a copy as config.json.bad");
+            app.toast(app.t("Your settings file couldn't be read; kept a copy as config.json.bad"));
         } else if how == "library" {
-            app.toast("Imported your macro library from the official app");
+            app.toast(app.t("Imported your macro library from the official app"));
         }
         app
     }
@@ -407,17 +407,45 @@ impl App {
         quit
     }
 
+    fn clear_transient_state(&mut self) {
+        self.recording = None;
+        self.capture_key = None;
+        self.sel_event = None;
+        self.sel_delay = false;
+        self.editing_event = false;
+        self.confirm = None;
+        self.rename = None;
+    }
+
+    /// Save app-level settings (window rect, language, toggles) without accidentally
+    /// persisting unsaved profile edits when auto-save is off.
+    fn save_app_config(&self) {
+        if !self.cfg.auto_save && !self.dirty.is_empty() {
+            let applied_cfg = Config {
+                profiles: self.applied.0.clone(),
+                active: self.applied.1,
+                ..self.cfg.clone()
+            };
+            applied_cfg.save();
+        } else {
+            self.cfg.save();
+        }
+    }
+
     fn switch_profile(&mut self, idx: usize, send_to_mouse: bool) {
         if idx >= self.cfg.profiles.len() || idx == self.cfg.active {
             return;
         }
         self.cfg.active = idx;
+        self.sel_macro = 0;
+        self.clear_transient_state();
         if send_to_mouse {
             self.mark(Dirty::Full);
             if self.cfg.auto_save {
                 self.toast(format!("Applying “{}” to the mouse…", self.cfg.profile().name));
             }
         } else {
+            self.dirty.clear();
             self.applied = (self.cfg.profiles.clone(), idx);
             self.cfg.save();
         }
@@ -455,9 +483,7 @@ impl App {
         self.cfg.profiles = self.applied.0.clone();
         self.cfg.active = self.applied.1.min(self.cfg.profiles.len().saturating_sub(1));
         self.dirty.clear();
-        self.recording = None;
-        self.sel_event = None;
-        self.editing_event = false;
+        self.clear_transient_state();
         self.cfg.save();
     }
 
@@ -820,7 +846,7 @@ impl eframe::App for App {
                     self.window_moved = Instant::now();
                 } else if self.window_moved.elapsed() > Duration::from_secs(1) {
                     self.cfg.window = Some(r);
-                    self.cfg.save();
+                    self.save_app_config();
                 }
                 ctx.request_repaint_after(Duration::from_millis(300));
             }
@@ -840,7 +866,7 @@ impl eframe::App for App {
                 if let Some(p) = self.applied.0.get_mut(self.applied.1) {
                     p.active_dpi = l;
                 }
-                self.cfg.save();
+                self.save_app_config();
             }
         }
         if self.dirty.is_empty() {
@@ -856,7 +882,7 @@ impl eframe::App for App {
         }
         if self.dev.take_resync() {
             self.mark(Dirty::Full);
-            self.toast("The mouse missed a change: re-sending your settings");
+            self.toast(self.t("The mouse missed a change: re-sending your settings"));
         }
         let status = self.dev.snapshot();
         if self.cfg.low_battery_alert {
@@ -893,7 +919,7 @@ impl eframe::App for App {
         // tell once when retries have stopped
         let gave_up = status.no_reply_streak > 2;
         if gave_up && !self.told_no_reply {
-            self.toast("The mouse isn't confirming changes. They were sent, but may not have applied.");
+            self.toast(self.t("The mouse isn't confirming changes. They were sent, but may not have applied."));
         }
         self.told_no_reply = gave_up;
         if status.pending_jobs > 0 {
@@ -987,22 +1013,22 @@ impl eframe::App for App {
                                 ui.painter().circle_filled(r.center(), 4.0, ACCENT);
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.label(RichText::new("Unsaved changes").size(15.0).strong());
-                                    ui.label(RichText::new("They aren't on your mouse yet").size(12.0).color(MUTED));
+                                    ui.label(RichText::new(self.t("Unsaved changes")).size(15.0).strong());
+                                    ui.label(RichText::new(self.t("They aren't on your mouse yet")).size(12.0).color(MUTED));
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let save_btn = egui::Button::new(RichText::new("Save to mouse").color(Color32::WHITE).strong())
+                                    let save_btn = egui::Button::new(RichText::new(self.t("Save to mouse")).color(Color32::WHITE).strong())
                                         .fill(ACCENT)
                                         .corner_radius(CornerRadius::same(10))
                                         .min_size(vec2(140.0, 38.0));
                                     if ui.add(save_btn).clicked() {
                                         save = true;
                                     }
-                                    let reset_btn = egui::Button::new(RichText::new("Discard").color(TEXT))
+                                    let reset_btn = egui::Button::new(RichText::new(self.t("Discard")).color(TEXT))
                                         .fill(PANEL2)
                                         .corner_radius(CornerRadius::same(10))
                                         .min_size(vec2(96.0, 38.0));
-                                    if ui.add(reset_btn).on_hover_text("Go back to what's on the mouse").clicked() {
+                                    if ui.add(reset_btn).on_hover_text(self.t("Go back to what's on the mouse")).clicked() {
                                         reset = true;
                                     }
                                 });
@@ -1011,10 +1037,10 @@ impl eframe::App for App {
                 });
             if save && pending {
                 self.send_pending();
-                self.toast("Saved to the mouse");
+                self.toast(self.t("Saved to the mouse"));
             } else if reset && pending {
                 self.discard_pending();
-                self.toast("Changes discarded");
+                self.toast(self.t("Changes discarded"));
             }
         }
 
@@ -1047,12 +1073,14 @@ impl eframe::App for App {
         }
     }
 
-    /// Closing with unsaved changes (auto-save off): keep what the mouse has,
-    /// so the saved settings always match the mouse.
+    /// Closing with unsaved changes: flush pending edits if auto-save is on,
+    /// or discard them if auto-save is off so saved settings always match the mouse.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // a profile picked from the tray while hidden, not yet seen by a frame
         self.take_tray_cmds();
-        if !self.cfg.auto_save && !self.dirty.is_empty() {
+        if self.cfg.auto_save && !self.dirty.is_empty() {
+            self.send_pending();
+        } else if !self.cfg.auto_save && !self.dirty.is_empty() {
             self.discard_pending();
         }
         self.dev.shutdown();
@@ -1074,13 +1102,13 @@ impl App {
                 battery_chip(ui, st.battery);
                 // connection
                 let (dot, text) = if !st.connected {
-                    (BAD, "Not connected".to_string())
+                    (BAD, self.t("Not connected").to_string())
                 } else if st.pending_jobs > 0 {
-                    (WARN, "Saving to mouse…".to_string())
+                    (WARN, self.t("Saving to mouse…").to_string())
                 } else if st.wired {
-                    (GOOD, "Connected · USB".to_string())
+                    (GOOD, self.t("Connected · USB").to_string())
                 } else {
-                    (GOOD, "Connected · 2.4G".to_string())
+                    (GOOD, self.t("Connected · 2.4G").to_string())
                 };
                 chip(ui, |ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
@@ -1211,7 +1239,7 @@ impl App {
                 // right-to-left row: options listed in reverse so they read White | Black
                 if segmented(ui, &mut black, &[(true, black_lbl.as_str()), (false, white_lbl.as_str())]) {
                     self.cfg.black_mouse = black;
-                    self.cfg.save();
+                    self.save_app_config();
                     self.mouse_tex = load_mouse_texture(ui.ctx(), black);
                 }
             });
@@ -1220,16 +1248,18 @@ impl App {
                 let mut lang = self.cfg.language;
                 if segmented(ui, &mut lang, &[(Lang::Pt, "Português"), (Lang::En, "English")]) {
                     self.cfg.language = lang;
-                    self.cfg.save();
+                    self.save_app_config();
                 }
             });
         });
         ui.add_space(12.0);
-        card(ui, "Saving", |ui| {
+        let lang = self.cfg.language;
+        let tr = |s: &'static str| crate::i18n::t(lang, s);
+        card(ui, tr("Saving"), |ui| {
             setting_row(
                 ui,
-                "Auto-save to mouse",
-                "On: every change goes to the mouse right away. Off: changes wait until you press Save Changes.",
+                tr("Auto-save to mouse"),
+                tr("On: every change goes to the mouse right away. Off: changes wait until you press Save Changes."),
                 |ui| {
                     let mut on = self.cfg.auto_save;
                     if toggle(ui, &mut on).changed() {
@@ -1238,70 +1268,70 @@ impl App {
                             // anything waiting goes out now
                             self.send_pending();
                         }
-                        self.cfg.save();
-                        self.toast(if on { "Auto-save on" } else { "Auto-save off: use Save Changes to apply" });
+                        self.save_app_config();
+                        self.toast(tr(if on { "Auto-save on" } else { "Auto-save off: use Save Changes to apply" }));
                     }
                 },
             );
         });
         ui.add_space(12.0);
-        card(ui, "Windows", |ui| {
-            setting_row(ui, "Start with Windows", "Open Rust Shark when you sign in", |ui| {
+        card(ui, tr("Windows"), |ui| {
+            setting_row(ui, tr("Start with Windows"), tr("Open Rust Shark when you sign in"), |ui| {
                 let mut on = self.autostart;
                 if toggle(ui, &mut on).changed() {
                     if crate::tray::set_autostart(on) {
                         self.autostart = on;
                     } else {
-                        self.toast("Windows didn't allow changing the startup setting");
+                        self.toast(tr("Windows didn't allow changing the startup setting"));
                     }
                 }
             });
             ui.separator();
-            setting_row(ui, "Start minimized", "When it starts with Windows, stay in the system tray instead of opening the window", |ui| {
+            setting_row(ui, tr("Start minimized"), tr("When it starts with Windows, stay in the system tray instead of opening the window"), |ui| {
                 let mut on = self.cfg.start_minimized;
                 if toggle(ui, &mut on).changed() {
                     self.cfg.start_minimized = on;
-                    self.cfg.save();
+                    self.save_app_config();
                 }
             });
             ui.separator();
-            setting_row(ui, "Close to system tray", "Closing the window keeps Rust Shark running by the clock. Quit from the tray icon's menu.", |ui| {
+            setting_row(ui, tr("Close to system tray"), tr("Closing the window keeps Rust Shark running by the clock. Quit from the tray icon's menu."), |ui| {
                 let mut on = self.cfg.close_to_tray;
                 if toggle(ui, &mut on).changed() {
                     self.cfg.close_to_tray = on;
-                    self.cfg.save();
+                    self.save_app_config();
                 }
             });
         });
         ui.add_space(12.0);
-        card(ui, "Backups", |ui| {
-            setting_row(ui, "Save a backup", "All profiles, macros and settings in one file", |ui| {
-                if ui.button("Save…").clicked() {
+        card(ui, tr("Backups"), |ui| {
+            setting_row(ui, tr("Save a backup"), tr("All profiles, macros and settings in one file"), |ui| {
+                if ui.button(tr("Save…")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark backup", &["json"]).set_file_name("rust-shark-backup.json").save_file() {
                         let ok = serde_json::to_string_pretty(&self.cfg).ok().is_some_and(|s| std::fs::write(&path, s).is_ok());
-                        self.toast(if ok { "Backup saved" } else { "Couldn't save the file" });
+                        self.toast(tr(if ok { "Backup saved" } else { "Couldn't save the file" }));
                     }
                 }
             });
             ui.separator();
-            setting_row(ui, "Restore a backup", "Replaces everything here with a backup file", |ui| {
-                if ui.button("Open…").clicked() {
+            setting_row(ui, tr("Restore a backup"), tr("Replaces everything here with a backup file"), |ui| {
+                if ui.button(tr("Open…")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark backup", &["json"]).pick_file() {
                         match Config::from_file(&path) {
                             Some(c) => self.restore = Some(Box::new(c)),
-                            None => self.toast("That file isn't a Rust Shark backup"),
+                            None => self.toast(tr("That file isn't a Rust Shark backup")),
                         }
                     }
                 }
             });
             ui.separator();
-            setting_row(ui, "Automatic backups", &format!("Made at startup and before anything is deleted, reset, imported or restored. The last {} are kept.", store::KEEP_BACKUPS), |ui| {
+            setting_row(ui, tr("Automatic backups"), &format!("Made at startup and before anything is deleted, reset, imported or restored. The last {} are kept.", store::KEEP_BACKUPS), |ui| {
                 let mut on = self.cfg.auto_backup;
                 if toggle(ui, &mut on).changed() {
                     self.cfg.auto_backup = on;
-                    self.cfg.save();
+                    self.save_app_config();
                 }
-                if ui.button("Open folder").clicked() {
+                if ui.button(tr("Open folder")).clicked() {
                     // it only exists once a backup has been made
                     let dir = store::backups_dir();
                     let _ = std::fs::create_dir_all(&dir);
@@ -1309,8 +1339,8 @@ impl App {
                 }
             });
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            if self.backups.0.elapsed() > Duration::from_secs(1) {
-                self.backups = (Instant::now(), store::list_backups());
+            if self.backups.0.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                self.backups = (Some(Instant::now()), store::list_backups());
             }
             let mut pick = None;
             for b in self.backups.1.iter().take(5) {
@@ -1318,7 +1348,7 @@ impl App {
                     ui.label(RichText::new(ago(now.saturating_sub(b.at))).size(13.0));
                     ui.label(RichText::new(b.why.replace('-', " ")).size(12.0).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Restore").clicked() {
+                        if ui.button(tr("Restore")).clicked() {
                             pick = Some(b.path.clone());
                         }
                     });
@@ -1327,7 +1357,7 @@ impl App {
             if let Some(path) = pick {
                 match Config::from_file(&path) {
                     Some(c) => self.restore = Some(Box::new(c)),
-                    None => self.toast("That backup can't be read"),
+                    None => self.toast(tr("That backup can't be read")),
                 }
             }
         });
@@ -1339,51 +1369,53 @@ impl App {
                 n(c.profiles.len()),
                 if self.cfg.auto_backup { " What's here now is backed up first." } else { " Automatic backups are off, so this can't be undone." }
             );
-            if let Some(yes) = confirm_modal(ui.ctx(), "Restore this backup?", &body, "Restore") {
+            if let Some(yes) = confirm_modal(ui.ctx(), lang, tr("Restore this backup?"), &body, tr("Restore")) {
                 let c = self.restore.take().filter(|_| yes);
                 if let Some(c) = c {
                     self.cfg.snapshot("restore");
                     let window = self.cfg.window;
                     self.cfg = Config { window, library_imported: true, ..*c };
                     self.cfg.save();
+                    self.mouse_tex = load_mouse_texture(ui.ctx(), self.cfg.black_mouse);
                     self.sel_macro = 0;
-                    self.sel_event = None;
+                    self.clear_transient_state();
+                    self.profile_confirm = None;
                     self.mark(Dirty::Full);
-                    self.toast("Backup restored");
+                    self.toast(self.t("Backup restored"));
                 }
             }
         }
         ui.add_space(12.0);
-        card(ui, "Updates", |ui| {
-            setting_row(ui, "Check for updates", "At startup, ask GitHub if a newer release exists. Nothing downloads on its own.", |ui| {
+        card(ui, tr("Updates"), |ui| {
+            setting_row(ui, tr("Check for updates"), tr("At startup, ask GitHub if a newer release exists. Nothing downloads on its own."), |ui| {
                 let mut on = self.cfg.check_updates;
                 if toggle(ui, &mut on).changed() {
                     self.cfg.check_updates = on;
-                    self.cfg.save();
+                    self.save_app_config();
                     self.update = on.then(|| crate::update::check(ui.ctx().clone()));
                 }
             });
         });
         ui.add_space(12.0);
-        card(ui, "About", |ui| {
+        card(ui, tr("About"), |ui| {
             ui.horizontal(|ui| {
                 ui.add(egui::Image::new(&self.logo_tex).fit_to_exact_size(vec2(56.0, 56.0)));
                 ui.vertical(|ui| {
                     ui.label(RichText::new(format!("Rust Shark {}", env!("CARGO_PKG_VERSION"))).size(18.0).strong());
-                    ui.label(RichText::new("Control app for the Attack Shark X6").color(MUTED));
+                    ui.label(RichText::new(tr("Control app for the Attack Shark X6")).color(MUTED));
                 });
             });
             ui.separator();
-            setting_row(ui, "Input icons", "Keyboard & mouse icons by amanz. Thank you!", |ui| {
+            setting_row(ui, tr("Input icons"), tr("Keyboard & mouse icons by amanz. Thank you!"), |ui| {
                 ui.hyperlink_to("amanz.itch.io", "https://amanz.itch.io/");
             });
             ui.separator();
-            setting_row(ui, "Settings icon", "Animated gear by Icons8", |ui| {
+            setting_row(ui, tr("Settings icon"), tr("Animated gear by Icons8"), |ui| {
                 ui.hyperlink_to("icons8.com", "https://icons8.com");
             });
             ui.separator();
-            setting_row(ui, "Settings folder", r"%APPDATA%\RustShark", |ui| {
-                if ui.button("Open").clicked() {
+            setting_row(ui, tr("Settings folder"), r"%APPDATA%\RustShark", |ui| {
+                if ui.button(tr("Open")).clicked() {
                     if let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("RustShark")) {
                         let _ = std::process::Command::new("explorer").arg(dir).spawn();
                     }
@@ -1394,7 +1426,9 @@ impl App {
 
     // ---------------------------------------------------------------- Home
     fn page_home(&mut self, ui: &mut Ui, st: &crate::device::Status) {
-        ui.heading("Overview");
+        let lang = self.cfg.language;
+        let tr = |s: &'static str| crate::i18n::t(lang, s);
+        ui.heading(tr("Overview"));
         ui.add_space(4.0);
         let p = self.cfg.profile().clone();
         let total = ui.available_width();
@@ -1468,9 +1502,9 @@ impl App {
                 ui.label(RichText::new("Attack Shark X6").size(20.0).strong());
             });
             let (dot, text) = match (st.connected, st.wired) {
-                (false, _) => (BAD, "Not connected"),
-                (true, true) => (GOOD, "Connected over USB"),
-                (true, false) => (GOOD, "Connected over 2.4G"),
+                (false, _) => (BAD, tr("Not connected")),
+                (true, true) => (GOOD, tr("Connected over USB")),
+                (true, false) => (GOOD, tr("Connected over 2.4G")),
             };
             centered_row(ui, 180.0, |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
@@ -1488,16 +1522,16 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let pct = st.battery.map_or("?".into(), |b| format!("{}%", b.1.min(10) as u32 * 10));
                     fixed_text(ui, &pct, FontId::proportional(26.0), TEXT, "100%");
-                    fixed_text(ui, st.battery.map_or("Waiting for the mouse…", |b| battery_state(b.0)), FontId::proportional(12.5), MUTED, "Waiting for the mouse…");
+                    fixed_text(ui, st.battery.map_or(tr("Waiting for the mouse…"), |b| battery_state(lang, b.0)), FontId::proportional(12.5), MUTED, "Waiting for the mouse…");
                 });
             });
             ui.add_space(4.0);
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Profile").color(MUTED));
+                ui.label(RichText::new(tr("Profile")).color(MUTED));
                 ui.add(egui::Label::new(RichText::new(&p.name).strong()).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.link("Manage").clicked() {
+                    if ui.link(tr("Manage")).clicked() {
                         self.page = Page::Profiles;
                     }
                 });
@@ -1571,27 +1605,27 @@ impl App {
             let side_by_side = ui.available_width() >= 500.0;
             let half = if side_by_side { (ui.available_width() - 10.0) / 2.0 } else { ui.available_width() };
             let sensor = |app: &mut Self, ui: &mut Ui| {
-                app.home_card(ui, "Sensor", Page::Performance, |app, ui| {
+                app.home_card(ui, tr("Sensor"), Page::Performance, |app, ui| {
                     let pr = app.cfg.profile();
-                    for (name, on) in [("Motion sync", pr.motion_sync), ("Angle snap", pr.angle_snap), ("Ripple control", pr.ripple)] {
-                        stat_row(ui, name, if on { "On" } else { "Off" }, if on { GOOD } else { MUTED });
+                    for (name, on) in [(tr("Motion sync"), pr.motion_sync), (tr("Angle snap"), pr.angle_snap), (tr("Ripple control"), pr.ripple)] {
+                        stat_row(ui, name, tr(if on { "On" } else { "Off" }), if on { GOOD } else { MUTED });
                     }
-                    stat_row(ui, "Key response", &format!("{} ms", pr.key_response as u32 * 2), TEXT);
+                    stat_row(ui, tr("Key response"), &format!("{} ms", pr.key_response as u32 * 2), TEXT);
                 });
             };
             let lighting = |app: &mut Self, ui: &mut Ui| {
-                app.home_card(ui, "Lighting & power", Page::Lighting, |app, ui| {
+                app.home_card(ui, tr("Lighting & power"), Page::Lighting, |app, ui| {
                     let pr = app.cfg.profile();
                     let (_, _, has_color) = light_controls(pr.light_mode);
                     let swatch = has_color.then_some(rgb(pr.light_color));
-                    stat_row_swatch(ui, "Effect", &keys::light_mode_name(pr.light_mode), TEXT, swatch);
+                    stat_row_swatch(ui, tr("Effect"), &keys::light_mode_name(pr.light_mode), TEXT, swatch);
                     match light_controls(pr.light_mode) {
-                        (true, _, _) => stat_row(ui, "Brightness", &format!("{} / 8", pr.light_brightness), TEXT),
-                        (_, true, _) => stat_row(ui, "Speed", &format!("{} / 8", pr.light_speed), TEXT),
-                        _ => stat_row(ui, "Colors", if pr.light_mode == 0 { "Off" } else { "Per DPI level" }, TEXT),
+                        (true, _, _) => stat_row(ui, tr("Brightness"), &format!("{} / 8", pr.light_brightness), TEXT),
+                        (_, true, _) => stat_row(ui, tr("Speed"), &format!("{} / 8", pr.light_speed), TEXT),
+                        _ => stat_row(ui, tr("Colors"), tr(if pr.light_mode == 0 { "Off" } else { "Per DPI level" }), TEXT),
                     }
-                    stat_row(ui, "Sleep after", &format!("{:.1} min", pr.sleep_half_min as f32 / 2.0), TEXT);
-                    stat_row(ui, "Deep sleep", &format!("{} min", pr.deep_sleep_min), TEXT);
+                    stat_row(ui, tr("Sleep after"), &format!("{:.1} min", pr.sleep_half_min as f32 / 2.0), TEXT);
+                    stat_row(ui, tr("Deep sleep"), &format!("{} min", pr.deep_sleep_min), TEXT);
                 });
             };
             // the bottom row also takes up any slack so both columns end level
@@ -1639,7 +1673,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(title.to_uppercase()).size(12.0).color(MUTED).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Label::new(RichText::new("Open ›").size(12.5).color(ACCENT)).sense(Sense::click())).clicked() {
+                        if ui.add(egui::Label::new(RichText::new(self.t("Open ›")).size(12.5).color(ACCENT)).sense(Sense::click())).clicked() {
                             self.page = page;
                         }
                     });
@@ -2149,13 +2183,25 @@ impl App {
         let measured = now.duration_since(rec.last).as_millis().clamp(1, u16::MAX as u128) as u16;
         rec.last = now;
         let fixed = self.fixed_delay();
-        let m = &mut self.cfg.profile_mut().macros[idx];
+        let Some(m) = self.cfg.profile_mut().macros.get_mut(idx) else {
+            self.recording = None;
+            return;
+        };
+        let before_len = m.events.len();
         if let Some(prev) = m.events.last_mut() {
             prev.delay_ms = fixed.unwrap_or(measured);
         }
         for (code, down) in events {
             if m.events.len() < protocol::MAX_MACRO_EVENTS {
                 m.events.push(MacroEvent { code, down, delay_ms: fixed.unwrap_or(10) });
+            }
+        }
+        let added = m.events.len() != before_len;
+        if added {
+            if self.cfg.profile().buttons.contains(&Binding::Macro(idx)) {
+                self.mark(Dirty::Macros);
+            } else {
+                self.cfg.save();
             }
         }
         ctx.request_repaint();
@@ -2187,17 +2233,21 @@ impl App {
         self.capture_key = None;
         let d = self.fixed_delay().unwrap_or(self.cfg.default_delay.max(1));
         let sel = self.sel_event;
-        let m = &mut self.cfg.profile_mut().macros[self.sel_macro];
-        let at = sel.filter(|&s| s < m.events.len()).map(|s| s + 1).unwrap_or(m.events.len());
-        m.events.insert(at, MacroEvent { code, down: false, delay_ms: d });
-        m.events.insert(at, MacroEvent { code, down: true, delay_ms: d });
-        m.events.truncate(protocol::MAX_MACRO_EVENTS);
-        self.sel_event = Some((at + 1).min(m.events.len().saturating_sub(1)));
+        let Some(m) = self.cfg.profile_mut().macros.get_mut(self.sel_macro) else {
+            return;
+        };
+        if !insert_click_pair(&mut m.events, sel, code, d) {
+            self.toast("Macro is full (50 actions max)");
+            return;
+        }
+        let at = sel.filter(|&s| s + 2 < m.events.len()).map(|s| s + 1).unwrap_or(m.events.len() - 2);
+        self.sel_event = Some(at + 1);
         self.sel_delay = false;
         if self.cfg.profile().buttons.contains(&Binding::Macro(self.sel_macro)) {
             self.mark(Dirty::Macros);
+        } else {
+            self.cfg.save();
         }
-        self.cfg.save();
     }
 
     /// Delay applied to new events, or None to keep recorded timing.
@@ -2506,13 +2556,15 @@ impl App {
                     self.capture_key = None;
                 }
                 if let Some(code) = add_mouse {
-                    let at = self.sel_event.filter(|&s| s < m.events.len()).map(|s| s + 1).unwrap_or(m.events.len());
                     let d = fixed.unwrap_or(self.cfg.default_delay.max(1));
-                    m.events.insert(at, MacroEvent { code, down: false, delay_ms: d });
-                    m.events.insert(at, MacroEvent { code, down: true, delay_ms: d });
-                    m.events.truncate(protocol::MAX_MACRO_EVENTS);
-                    self.sel_event = Some((at + 1).min(m.events.len().saturating_sub(1)));
-                    self.sel_delay = false;
+                    let sel = self.sel_event;
+                    if insert_click_pair(&mut m.events, sel, code, d) {
+                        let at = sel.filter(|&s| s + 2 < m.events.len()).map(|s| s + 1).unwrap_or(m.events.len() - 2);
+                        self.sel_event = Some(at + 1);
+                        self.sel_delay = false;
+                    } else {
+                        self.toast("Macro is full (50 actions max)");
+                    }
                 }
 
                 // ---- selected action tools
@@ -2601,7 +2653,7 @@ impl App {
                         if t.changed() || v.changed() {
                             self.cfg.use_default_delay = on;
                             self.cfg.default_delay = ms;
-                            self.cfg.save();
+                            self.save_app_config();
                         }
                         if !narrow {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2629,7 +2681,7 @@ impl App {
                 Confirm::Wipe => ("Wipe all actions?", format!("Removes all {} actions from “{}”. This can't be undone.", m.events.len(), macro_name(&m)), "Wipe all"),
                 Confirm::DeleteMacro => ("Delete this macro?", format!("“{}” and its actions will be gone, and buttons using it go back to their default. This can't be undone.", macro_name(&m)), "Delete macro"),
             };
-            if let Some(yes) = confirm_modal(ui.ctx(), title, &body, yes) {
+            if let Some(yes) = confirm_modal(ui.ctx(), self.cfg.language, title, &body, yes) {
                 if yes {
                     match what {
                         Confirm::Wipe => {
@@ -2650,16 +2702,8 @@ impl App {
 
         if delete {
             let p = self.p();
-            p.macros.remove(idx);
-            for b in p.buttons.iter_mut() {
-                match b {
-                    Binding::Macro(i) if *i == idx => *b = Binding::Code([0x01, 0, 0]),
-                    Binding::Macro(i) if *i > idx => *i -= 1,
-                    _ => {}
-                }
-            }
-            self.recording = None;
-            self.sel_event = None;
+            delete_macro_at(p, idx);
+            self.clear_transient_state();
             self.mark(Dirty::Buttons);
             return;
         }
@@ -2848,7 +2892,9 @@ impl App {
 
     // ---------------------------------------------------------------- Power
     fn page_power(&mut self, ui: &mut Ui, st: &crate::device::Status) {
-        ui.heading("Power");
+        let lang = self.cfg.language;
+        let tr = |s: &'static str| crate::i18n::t(lang, s);
+        ui.heading(tr("Power"));
         ui.add_space(4.0);
         // battery (upright) on the left, sleep timers beside it; both cards share a height
         let gap = 12.0;
@@ -2861,7 +2907,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 card_height(ui.ctx(), h);
-                card(ui, "Battery", |ui| {
+                card(ui, tr("Battery"), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(6.0);
                         let (rect, _) = ui.allocate_exact_size(vec2(76.0, 148.0), Sense::hover());
@@ -2869,21 +2915,21 @@ impl App {
                         ui.add_space(10.0);
                         let pct = st.battery.map_or("?".into(), |b| format!("{}%", b.1.min(10) as u32 * 10));
                         ui.label(RichText::new(pct).size(34.0).color(TEXT));
-                        ui.label(RichText::new(st.battery.map_or("Waiting for the mouse…", |b| battery_state(b.0))).size(14.0).color(MUTED));
+                        ui.label(RichText::new(st.battery.map_or(tr("Waiting for the mouse…"), |b| battery_state(lang, b.0))).size(14.0).color(MUTED));
                         ui.add_space(4.0);
-                        ui.label(RichText::new(if st.battery.is_some() { "Reported in 10% steps" } else { "Move the mouse to wake it" }).size(12.0).color(MUTED));
+                        ui.label(RichText::new(tr(if st.battery.is_some() { "Reported in 10% steps" } else { "Move the mouse to wake it" })).size(12.0).color(MUTED));
                     });
                 });
                 n.push(card_natural(ui.ctx()));
             });
             ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 card_height(ui.ctx(), h);
-                card(ui, "Sleep", |ui| {
+                card(ui, tr("Sleep"), |ui| {
                     let mut p = self.cfg.profile().clone();
                     let mut changed = false;
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Sleep after").size(15.0));
-                    ui.label(RichText::new("Dims and saves power when idle").size(12.0).color(MUTED));
+                    ui.label(RichText::new(tr("Sleep after")).size(15.0));
+                    ui.label(RichText::new(tr("Dims and saves power when idle")).size(12.0).color(MUTED));
                     ui.add_space(10.0);
                     ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(120.0);
                     let mut half = p.sleep_half_min as u32;
@@ -2894,8 +2940,8 @@ impl App {
                     ui.add_space(22.0);
                     ui.separator();
                     ui.add_space(22.0);
-                    ui.label(RichText::new("Deep sleep after").size(15.0));
-                    ui.label(RichText::new("Fully powers down; click to wake").size(12.0).color(MUTED));
+                    ui.label(RichText::new(tr("Deep sleep after")).size(15.0));
+                    ui.label(RichText::new(tr("Fully powers down; click to wake")).size(12.0).color(MUTED));
                     ui.add_space(10.0);
                     changed |= ui.add(egui::Slider::new(&mut p.deep_sleep_min, 1..=60).suffix(" min")).changed();
                     if changed {
@@ -2905,13 +2951,13 @@ impl App {
                     ui.add_space(18.0);
                     ui.separator();
                     ui.add_space(12.0);
-                    let low_lbl = self.t("Low battery warning").to_string();
-                    let low_hint = self.t("Show a warning when battery drops to 20% or below").to_string();
-                    setting_row(ui, &low_lbl, &low_hint, |ui| {
+                    let low_lbl = tr("Low battery warning");
+                    let low_hint = tr("Show a warning when battery drops to 20% or below");
+                    setting_row(ui, low_lbl, low_hint, |ui| {
                         let mut on = self.cfg.low_battery_alert;
                         if toggle(ui, &mut on).changed() {
                             self.cfg.low_battery_alert = on;
-                            self.cfg.save();
+                            self.save_app_config();
                         }
                     });
                 });
@@ -2923,9 +2969,11 @@ impl App {
 
     // ---------------------------------------------------------------- Profiles
     fn page_profiles(&mut self, ui: &mut Ui) {
-        ui.heading("Profiles");
+        let lang = self.cfg.language;
+        let tr = |s: &'static str| crate::i18n::t(lang, s);
+        ui.heading(tr("Profiles"));
         ui.add_space(4.0);
-        card(ui, "Saved profiles", |ui| {
+        card(ui, tr("Saved profiles"), |ui| {
             let mut switch_to = None;
             for (i, p) in self.cfg.profiles.iter().enumerate() {
                 let active = self.cfg.active == i;
@@ -2934,7 +2982,7 @@ impl App {
                     Stroke::new(1.0_f32, if active { ACCENT } else { Color32::TRANSPARENT }), egui::StrokeKind::Inside);
                 ui.painter().text(rect.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, &p.name, FontId::proportional(15.0), TEXT);
                 ui.painter().text(rect.right_center() + vec2(-14.0, 0.0), Align2::RIGHT_CENTER,
-                    if active { "ACTIVE ON MOUSE" } else if resp.hovered() { "click to apply" } else { "" }, FontId::proportional(11.5), if active { ACCENT } else { MUTED });
+                    if active { tr("ACTIVE ON MOUSE") } else if resp.hovered() { tr("click to apply") } else { "" }, FontId::proportional(11.5), if active { ACCENT } else { MUTED });
                 if resp.clicked() && !active {
                     switch_to = Some(i);
                 }
@@ -2945,22 +2993,22 @@ impl App {
 
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("+  New").clicked() {
+                if ui.button(tr("+  New")).clicked() {
                     let name = format!("Profile {}", self.cfg.profiles.len() + 1);
                     self.cfg.profiles.push(Profile { name, ..Profile::default() });
                     self.cfg.save();
                 }
-                if ui.button("Duplicate").clicked() {
+                if ui.button(tr("Duplicate")).clicked() {
                     let mut p = self.cfg.profile().clone();
                     p.name = format!("{} copy", p.name);
                     p.sanitize();
                     self.cfg.profiles.push(p);
                     self.cfg.save();
                 }
-                if ui.button("Rename").clicked() {
+                if ui.button(tr("Rename")).clicked() {
                     self.rename = Some(self.cfg.profile().name.clone());
                 }
-                if ui.add_enabled(self.cfg.profiles.len() > 1, egui::Button::new("Delete")).clicked() {
+                if ui.add_enabled(self.cfg.profiles.len() > 1, egui::Button::new(tr("Delete"))).clicked() {
                     self.profile_confirm = Some(ProfileConfirm::Delete);
                 }
             });
@@ -2968,7 +3016,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(240.0).char_limit(24));
                     r.request_focus();
-                    let done = ui.button("Save").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let done = ui.button(tr("Save")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if done && !name.trim().is_empty() {
                         self.p().name = name.trim().to_string();
                         self.cfg.save();
@@ -2980,20 +3028,16 @@ impl App {
         });
 
         ui.add_space(12.0);
-        card(ui, "Tools", |ui| {
-            setting_row(ui, "Re-send everything", "Writes the whole active profile to the mouse", |ui| {
-                if ui.button("Sync now").clicked() {
+        card(ui, tr("Tools"), |ui| {
+            setting_row(ui, tr("Re-send everything"), tr("Writes the whole active profile to the mouse"), |ui| {
+                if ui.button(tr("Sync now")).clicked() {
                     self.mark(Dirty::Full);
-                    self.toast("Sending full profile…");
+                    self.toast(tr("Sending full profile…"));
                 }
             });
             ui.separator();
-            let exp_imp_lbl = self.t("Export / Import profile").to_string();
-            let exp_imp_hint = self.t("Save the active profile as JSON or load one from disk").to_string();
-            let exp_btn = self.t("Export…").to_string();
-            let imp_btn = self.t("Import…").to_string();
-            setting_row(ui, &exp_imp_lbl, &exp_imp_hint, |ui| {
-                if ui.button(&imp_btn).clicked() {
+            setting_row(ui, tr("Export / Import profile"), tr("Save the active profile as JSON or load one from disk"), |ui| {
+                if ui.button(tr("Import…")).clicked() {
                     if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark profile", &["json"]).pick_file() {
                         match store::import_profile(&path) {
                             Ok(p) => {
@@ -3003,26 +3047,26 @@ impl App {
                                 self.cfg.save();
                                 self.toast(format!("Imported “{name}”"));
                             }
-                            Err(_) => self.toast(self.t("That file isn't a valid Rust Shark profile")),
+                            Err(_) => self.toast(tr("That file isn't a valid Rust Shark profile")),
                         }
                     }
                 }
-                if ui.button(&exp_btn).clicked() {
+                if ui.button(tr("Export…")).clicked() {
                     let p = self.cfg.profile();
                     let fname = format!("{}.json", p.name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"));
                     if let Some(path) = rfd::FileDialog::new().add_filter("Rust Shark profile", &["json"]).set_file_name(&fname).save_file() {
                         let msg = if store::export_profile(&path, p).is_ok() {
-                            self.t("Profile exported")
+                            tr("Profile exported")
                         } else {
-                            self.t("Couldn't save the file")
+                            tr("Couldn't save the file")
                         };
                         self.toast(msg);
                     }
                 }
             });
             ui.separator();
-            setting_row(ui, "Import from official app", "Adds the profiles saved by the Attack Shark software", |ui| {
-                if ui.button("Import").clicked() {
+            setting_row(ui, tr("Import from official app"), tr("Adds the profiles saved by the Attack Shark software"), |ui| {
+                if ui.button(tr("Import")).clicked() {
                     match store::import_official() {
                         Some(ps) => {
                             self.cfg.snapshot("import");
@@ -3035,13 +3079,13 @@ impl App {
                             self.cfg.save();
                             self.toast(format!("Imported {n} profile(s)"));
                         }
-                        None => self.toast("No official app data found"),
+                        None => self.toast(tr("No official app data found")),
                     }
                 }
             });
             ui.separator();
-            setting_row(ui, "Factory defaults", "Resets this profile to the mouse's defaults", |ui| {
-                if ui.button(RichText::new("Reset").color(BAD)).clicked() {
+            setting_row(ui, tr("Factory defaults"), tr("Resets this profile to the mouse's defaults"), |ui| {
+                if ui.button(RichText::new(tr("Reset")).color(BAD)).clicked() {
                     self.profile_confirm = Some(ProfileConfirm::Reset);
                 }
             });
@@ -3052,7 +3096,7 @@ impl App {
                 ProfileConfirm::Delete => ("Delete this profile?", format!("“{name}” and all its settings and macros will be gone. This can't be undone."), "Delete profile"),
                 ProfileConfirm::Reset => ("Reset to factory defaults?", format!("Every setting in “{name}” goes back to the mouse's defaults, and its macros are removed. This can't be undone."), "Reset profile"),
             };
-            if let Some(yes) = confirm_modal(ui.ctx(), title, &body, yes) {
+            if let Some(yes) = confirm_modal(ui.ctx(), lang, title, &body, yes) {
                 if yes {
                     self.cfg.snapshot(match what {
                         ProfileConfirm::Delete => "delete-profile",
@@ -3063,11 +3107,15 @@ impl App {
                         ProfileConfirm::Delete if self.cfg.profiles.len() > 1 => {
                             self.cfg.profiles.remove(self.cfg.active);
                             self.cfg.active = 0;
+                            self.sel_macro = 0;
+                            self.clear_transient_state();
                             self.mark(Dirty::Full);
                         }
                         ProfileConfirm::Delete => {}
                         ProfileConfirm::Reset => {
                             *self.p() = Profile { name, ..Profile::default() };
+                            self.sel_macro = 0;
+                            self.clear_transient_state();
                             self.mark(Dirty::Full);
                         }
                     }
@@ -3234,13 +3282,14 @@ fn centered_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 }
 
 
-fn battery_state(state: u8) -> &'static str {
-    match state {
+fn battery_state(lang: Lang, state: u8) -> &'static str {
+    let en = match state {
         1 => "On battery",
         2 => "Fully charged",
         3 => "Charging",
         _ => "Unknown",
-    }
+    };
+    crate::i18n::t(lang, en)
 }
 
 fn battery_color(level: u8, charging: bool) -> Color32 {
@@ -3433,5 +3482,67 @@ fn draw_mouse(ui: &Ui, rect: Rect) {
     for fy in [0.42f32, 0.55] {
         let y = rect.top() + rect.height() * fy;
         p.rect_filled(Rect::from_center_size(Pos2::new(body.left() + 2.0, y), vec2(6.0, 34.0)), CornerRadius::same(3), BORDER);
+    }
+}
+
+/// Insert a press + release pair after `sel` (or at the end), refusing if it would exceed
+/// `MAX_MACRO_EVENTS` so a release event is never silently truncated.
+fn insert_click_pair(events: &mut Vec<MacroEvent>, sel: Option<usize>, code: u8, delay_ms: u16) -> bool {
+    if events.len() + 2 > protocol::MAX_MACRO_EVENTS {
+        return false;
+    }
+    let at = sel.filter(|&s| s < events.len()).map(|s| s + 1).unwrap_or(events.len());
+    events.insert(at, MacroEvent { code, down: false, delay_ms });
+    events.insert(at, MacroEvent { code, down: true, delay_ms });
+    true
+}
+
+/// Remove macro `idx`, restore any button using it to its factory default, and shift higher indices.
+fn delete_macro_at(p: &mut Profile, idx: usize) {
+    if idx >= p.macros.len() {
+        return;
+    }
+    p.macros.remove(idx);
+    let defaults = Profile::default().buttons;
+    for (slot, b) in p.buttons.iter_mut().enumerate() {
+        match b {
+            Binding::Macro(i) if *i == idx => *b = defaults[slot],
+            Binding::Macro(i) if *i > idx => *i -= 1,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_click_pair_rejects_overflow_without_dropping_release() {
+        let mut events = vec![MacroEvent { code: 0x04, down: true, delay_ms: 10 }; protocol::MAX_MACRO_EVENTS - 1];
+        assert!(!insert_click_pair(&mut events, None, 0xF1, 10));
+        assert_eq!(events.len(), protocol::MAX_MACRO_EVENTS - 1);
+
+        events.pop(); // 48 events: now 2 fit cleanly
+        assert!(insert_click_pair(&mut events, None, 0xF1, 10));
+        assert_eq!(events.len(), protocol::MAX_MACRO_EVENTS);
+        assert!(events[48].down);
+        assert!(!events[49].down);
+    }
+
+    #[test]
+    fn delete_macro_restores_default_button_binding_and_shifts_indices() {
+        let mut p = Profile::default();
+        p.macros.push(Macro { name: "A".into(), events: vec![], repeat: 0, loops: 1, kind: 2 });
+        p.macros.push(Macro { name: "B".into(), events: vec![], repeat: 0, loops: 1, kind: 2 });
+        p.buttons[0] = Binding::Macro(0); // Left click
+        p.buttons[6] = Binding::Macro(1); // Side front
+
+        delete_macro_at(&mut p, 0);
+
+        assert_eq!(p.macros.len(), 1);
+        assert_eq!(p.macros[0].name, "B");
+        assert_eq!(p.buttons[0], Profile::default().buttons[0]); // restored to Left click, not disabled
+        assert_eq!(p.buttons[6], Binding::Macro(0)); // shifted down
     }
 }

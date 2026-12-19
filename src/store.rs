@@ -54,9 +54,12 @@ pub fn saved_window() -> Option<[f32; 4]> {
     serde_json::from_value(v.get("window")?.clone()).ok()
 }
 
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Save only which profile is active, leaving the rest of the file as it is
 /// (for the tray, which switches profiles while the app isn't running frames).
 pub fn save_active(idx: usize) {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p = config_path();
     let Ok(s) = std::fs::read_to_string(&p) else { return };
     let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&s) else { return };
@@ -134,7 +137,9 @@ pub fn import_official_library() -> Vec<Macro> {
                     MacroEvent { code: r[e], down: r[e + 1] == 1, delay_ms: u16_at(r, e + 2).unwrap_or(10).max(1) }
                 })
                 .collect();
-            Some(Macro { name, events, repeat: 0, loops: 1, kind: 2 })
+            let mut m = Macro { name, events, repeat: 0, loops: 1, kind: 2 };
+            m.sanitize();
+            Some(m)
         })
         .collect()
 }
@@ -196,6 +201,7 @@ impl Config {
     }
 
     pub fn save(&self) {
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = config_path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -275,7 +281,7 @@ pub fn list_backups() -> Vec<Backup> {
             Some(Backup { at: at.parse().ok()?, why: why.to_string(), path })
         })
         .collect();
-    v.sort_by(|a, b| b.at.cmp(&a.at));
+    v.sort_by_key(|a| std::cmp::Reverse(a.at));
     v
 }
 

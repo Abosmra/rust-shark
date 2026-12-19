@@ -35,10 +35,27 @@ pub fn check(ctx: egui::Context) -> Found {
     found
 }
 
-/// "v0.3.0" > "0.2.0"? Missing or non-numeric parts count as 0.
+/// "v0.3.0" > "0.2.0"? Trailing zero components are equal; pre-release/build suffixes are ignored.
 fn is_newer(tag: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> { s.trim_start_matches('v').split('.').map(|p| p.parse().unwrap_or(0)).collect() };
-    parse(tag) > parse(current)
+    let parse = |s: &str| -> Vec<u32> {
+        let core = s
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        core.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+    };
+    let a = parse(tag);
+    let b = parse(current);
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -50,6 +67,9 @@ mod tests {
         assert!(!super::is_newer("v0.2.0", "0.2.0"));
         assert!(!super::is_newer("v0.1.0", "0.2.0"));
         assert!(super::is_newer("v1.0.1", "1.0.0"));
+        assert!(super::is_newer("V1.2.1", "1.2.0"));
+        assert!(!super::is_newer("v1.2.0.0", "1.2.0"));
+        assert!(!super::is_newer("v1.2.0-beta.1", "1.2.0"));
     }
 
     #[test]

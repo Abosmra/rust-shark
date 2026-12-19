@@ -62,9 +62,16 @@ fn window_icon() -> egui::IconData {
     egui::IconData { rgba: img.into_raw(), width, height }
 }
 
+fn is_valid_window_rect(r: &[f32; 4]) -> bool {
+    r.iter().all(|v| v.is_finite()) && r[2] >= 400.0 && r[3] >= 300.0
+}
+
 /// Is the saved window's title bar on a connected monitor? (A monitor may have been
 /// unplugged since.) Positions are logical points, so try the common display scales.
 fn on_screen(r: &[f32; 4]) -> bool {
+    if !is_valid_window_rect(r) {
+        return false;
+    }
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
     let (x, y) = (r[0] + r[2] / 2.0, r[1] + 12.0);
@@ -214,5 +221,14 @@ mod recovery_tests {
         assert_eq!(encode_events(&m.events).len(), 60);
         let chunks = macro_chunks(1, &m);
         assert_eq!(chunks[0][4 + 25], 50); // event count byte (buffer index 28)
+    }
+
+    #[test]
+    fn window_rect_validation_rejects_invalid_values() {
+        assert!(crate::is_valid_window_rect(&[100.0, 100.0, 1180.0, 760.0]));
+        assert!(!crate::is_valid_window_rect(&[f32::NAN, 100.0, 1180.0, 760.0]));
+        assert!(!crate::is_valid_window_rect(&[100.0, f32::INFINITY, 1180.0, 760.0]));
+        assert!(!crate::is_valid_window_rect(&[100.0, 100.0, 0.0, 760.0]));
+        assert!(!crate::is_valid_window_rect(&[100.0, 100.0, 1180.0, -50.0]));
     }
 }
