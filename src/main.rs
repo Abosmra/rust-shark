@@ -118,13 +118,12 @@ fn main() -> eframe::Result<()> {
         .with_title("Rust Shark")
         .with_icon(window_icon())
         .with_inner_size(saved.map(|r| [r[2], r[3]]).unwrap_or_else(start_size))
-        .with_min_inner_size([960.0, 620.0])
-        .with_visible(!hidden);
+        .with_min_inner_size([960.0, 620.0]);
     if let Some(r) = saved {
         viewport = viewport.with_position([r[0], r[1]]);
     }
     let opts = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("Rust Shark", opts, Box::new(|cc| Ok(Box::new(ui::App::new(cc)))))
+    eframe::run_native("Rust Shark", opts, Box::new(|cc| Ok(Box::new(ui::App::new(cc, hidden)))))
 }
 
 #[cfg(test)]
@@ -147,10 +146,68 @@ mod import_tests {
     }
 }
 
+/// Tests that point SHARK_CONFIG somewhere take turns (it's process-wide).
+#[cfg(test)]
+static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod recovery_tests {
-    /// Tests that point SHARK_CONFIG somewhere take turns (it's process-wide).
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::ENV;
+
+    /// Not valid UTF-8 (e.g. disk corruption): kept, like any other unreadable file.
+    #[test]
+    fn non_utf8_config_is_backed_up() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rust-shark-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        std::fs::write(&cfg, b"\xff mine").unwrap();
+        std::env::set_var("SHARK_CONFIG", &cfg);
+        let (_, how) = crate::store::Config::load();
+        std::env::remove_var("SHARK_CONFIG");
+        let kept = std::fs::read(dir.join("config.json.bad"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(how, "recovered");
+        assert_eq!(kept.unwrap(), b"\xff mine");
+    }
+
+    /// Settings another program has locked are never replaced: first untouched, then, once
+    /// they can be moved, kept as config.json.bad. A short lock is simply waited out.
+    #[test]
+    fn locked_config_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rust-shark-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::env::set_var("SHARK_CONFIG", &path);
+        let (mut cfg, _) = crate::store::Config::load();
+        cfg.profile_mut().name = "MINE".into();
+        cfg.save();
+        let lock = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let name = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default().contains("MINE");
+
+        let brief = lock();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            drop(brief);
+        });
+        let (_, waited) = crate::store::Config::load();
+        t.join().unwrap();
+
+        let held = lock();
+        let (defaults, how) = crate::store::Config::load();
+        defaults.save();
+        crate::store::save_active(0);
+        drop(held);
+        let untouched = name("config.json");
+        defaults.save();
+        let kept = name("config.json.bad");
+        std::env::remove_var("SHARK_CONFIG");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((waited, how), ("loaded", "unreadable"));
+        assert!(untouched && kept);
+    }
 
     /// An unreadable settings file is kept as config.json.bad, never silently overwritten.
     #[test]

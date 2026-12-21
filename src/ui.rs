@@ -71,6 +71,52 @@ enum Confirm {
 struct Recorder {
     last: Instant,
     mods: egui::Modifiers,
+    /// Keys whose press has been recorded and that are still down.
+    held: BTreeSet<u8>,
+    /// Clipboard keys already down when recording started: not part of the macro.
+    ignore: BTreeSet<u8>,
+    /// No room for another key: recording stops once the ones still down are released.
+    full: bool,
+}
+
+impl Recorder {
+    fn new(mods: egui::Modifiers) -> Self {
+        let ignore = keys::clipboard_keys().into_iter().filter(|k| k.1).map(|k| k.0).collect();
+        Recorder { last: Instant::now(), mods, held: BTreeSet::new(), ignore, full: false }
+    }
+
+    /// Presses and releases (HID code, down) since the last frame. `clip` is
+    /// `keys::clipboard_keys()`: egui doesn't report those presses, only the releases.
+    fn step(&mut self, m: egui::Modifiers, events: &[egui::Event], clip: &[(u8, bool)]) -> Vec<(u8, bool)> {
+        let mut out = Vec::new();
+        for (was, code, now) in [(self.mods.ctrl, 0xE0u8, m.ctrl), (self.mods.shift, 0xE1, m.shift), (self.mods.alt, 0xE2, m.alt)] {
+            if was != now {
+                out.push((code, now));
+            }
+        }
+        self.mods = m;
+        for e in events {
+            let egui::Event::Key { key, physical_key, pressed, repeat: false, .. } = e else { continue };
+            let Some(code) = keys::event_to_hid(*key, *physical_key) else { continue };
+            if *pressed {
+                self.ignore.remove(&code);
+                if self.held.insert(code) {
+                    out.push((code, true));
+                }
+            } else if self.held.remove(&code) {
+                out.push((code, false));
+            } else if !self.ignore.remove(&code) && clip.iter().any(|k| k.0 == code) {
+                // pressed and released between two frames
+                out.extend([(code, true), (code, false)]);
+            }
+        }
+        for &(code, down) in clip {
+            if down && !self.ignore.contains(&code) && self.held.insert(code) {
+                out.push((code, true));
+            }
+        }
+        out
+    }
 }
 
 pub struct App {
@@ -116,8 +162,17 @@ pub struct App {
     /// Window rect seen last frame and when it last changed (saved once it settles).
     window_seen: Option<[f32; 4]>,
     window_moved: Instant,
-    /// Profiles as last sent to the mouse (what "Reset" goes back to).
+    /// Profiles as last sent to the mouse (what "Discard" goes back to). Same profiles and
+    /// macros, in the same order, as `cfg`: anything that adds or removes one does it in both.
     applied: (Vec<Profile>, usize),
+    /// The mouse doesn't have `applied` yet (e.g. its profile was just deleted or restored).
+    stale: bool,
+    /// Something was sent and the mouse hasn't confirmed all of it yet.
+    in_flight: bool,
+    /// Say "Saved to the mouse" once it has.
+    say_saved: bool,
+    /// Started into the tray: hide the window once eframe has shown its first frame.
+    start_hidden: bool,
     /// Page that's currently scrolled; a different page starts at the top.
     shown_page: Option<Page>,
     /// Input icons by amanz, keyed by (code, outlined).
@@ -307,7 +362,7 @@ fn load_png(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::Textu
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
         style(&cc.egui_ctx);
         // room for the equal-height layout to settle before anything is painted
         cc.egui_ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
@@ -317,12 +372,54 @@ impl App {
             crate::tray::set_window(cc);
             crate::tray::create(cc.egui_ctx.clone(), dev.clone(), &cfg.profiles, cfg.active, cfg.language)
         };
+        // without a tray icon there would be no way back to a hidden window
+        let start_hidden = start_hidden && tray.is_some();
+        if start_hidden {
+            crate::tray::cloak(true);
+        }
+        let mut app = App::build(&cc.egui_ctx, cfg, dev);
+        app.tray = tray;
+        app.start_hidden = start_hidden;
+        app.autostart = crate::tray::autostart_enabled() && crate::tray::set_autostart(true); // refresh the path in case the exe moved
+        app.cfg.snapshot("startup");
+        if app.cfg.mouse_unsynced {
+            app.resend_applied(); // the last run ended before the mouse confirmed everything
+        }
+        app.mouse_tex = load_mouse_texture(&cc.egui_ctx, app.cfg.black_mouse);
+        if app.cfg.check_updates && std::env::var_os("SHARK_OFFLINE").is_none() {
+            app.update = Some(crate::update::check(cc.egui_ctx.clone()));
+        }
+        if let Some(i) = std::env::var("SHARK_MACRO").ok().and_then(|v| v.parse::<usize>().ok()) {
+            app.sel_macro = i;
+        }
+        // Dev aid: SHARK_PAGE=buttons|macros|lighting|power|profiles opens that page.
+        if let Ok(pg) = std::env::var("SHARK_PAGE") {
+            if let Some((p, _)) = PAGES.iter().find(|(_, l)| l.eq_ignore_ascii_case(&pg)) {
+                app.page = *p;
+            }
+        }
+        if how == "imported" {
+            app.cfg.save();
+            app.toast(app.t("Imported your settings from the official app"));
+        } else if how == "recovered" {
+            app.toast(app.t("Your settings file couldn't be read; kept a copy as config.json.bad"));
+        } else if how == "unreadable" {
+            app.toast(app.t("Your settings file couldn't be read. Using defaults for now; the file is left as it was."));
+        } else if how == "library" {
+            app.toast(app.t("Imported your macro library from the official app"));
+        }
+        app
+    }
+
+    /// The app's state, before anything that touches the window, tray or registry.
+    fn build(ctx: &egui::Context, cfg: Config, dev: Device) -> Self {
+        let applied = (cfg.profiles.clone(), cfg.active);
         let tray_menu_key = (
             cfg.profiles.iter().map(|p| p.name.clone()).collect(),
             cfg.active,
             cfg.language,
         );
-        let mut app = App {
+        App {
             cfg,
             dev,
             page: Page::Home,
@@ -344,45 +441,25 @@ impl App {
             editing_event: false,
             macro_search: String::new(),
             mouse_tex: None, // set below, from the config's mouse colour
-            logo_tex: load_logo_texture(&cc.egui_ctx),
-            gear: load_gear(&cc.egui_ctx),
+            logo_tex: load_logo_texture(ctx),
+            gear: load_gear(ctx),
             gear_hover: None,
             update: None, // started below if the setting is on
-            tray,
+            tray: None,
             last_tray_tooltip: String::new(),
             tray_menu_key,
             low_battery_warned: false,
-            autostart: crate::tray::autostart_enabled() && crate::tray::set_autostart(true), // refresh the path in case the exe moved
+            autostart: false,
             window_seen: None,
             window_moved: Instant::now(),
-            applied: (Vec::new(), 0),
+            applied,
+            stale: false,
+            in_flight: false,
+            say_saved: false,
+            start_hidden: false,
             shown_page: None,
-            icons: load_input_icons(&cc.egui_ctx),
-        };
-        app.applied = (app.cfg.profiles.clone(), app.cfg.active);
-        app.cfg.snapshot("startup");
-        app.mouse_tex = load_mouse_texture(&cc.egui_ctx, app.cfg.black_mouse);
-        if app.cfg.check_updates && std::env::var_os("SHARK_OFFLINE").is_none() {
-            app.update = Some(crate::update::check(cc.egui_ctx.clone()));
+            icons: load_input_icons(ctx),
         }
-        if let Some(i) = std::env::var("SHARK_MACRO").ok().and_then(|v| v.parse::<usize>().ok()) {
-            app.sel_macro = i;
-        }
-        // Dev aid: SHARK_PAGE=buttons|macros|lighting|power|profiles opens that page.
-        if let Ok(pg) = std::env::var("SHARK_PAGE") {
-            if let Some((p, _)) = PAGES.iter().find(|(_, l)| l.eq_ignore_ascii_case(&pg)) {
-                app.page = *p;
-            }
-        }
-        if how == "imported" {
-            app.cfg.save();
-            app.toast(app.t("Imported your settings from the official app"));
-        } else if how == "recovered" {
-            app.toast(app.t("Your settings file couldn't be read; kept a copy as config.json.bad"));
-        } else if how == "library" {
-            app.toast(app.t("Imported your macro library from the official app"));
-        }
-        app
     }
 
     fn t(&self, en: &'static str) -> &'static str {
@@ -432,22 +509,119 @@ impl App {
         }
     }
 
+    /// There are edits waiting for the Save button.
+    fn unsaved(&self) -> bool {
+        !self.cfg.auto_save && !self.dirty.is_empty()
+    }
+
+    /// Change that isn't one of the edits "Discard" takes back (adding, renaming or removing
+    /// a profile or macro): make it in the saved profiles too. Gets the active index.
+    fn edit_both(&mut self, f: impl Fn(&mut Vec<Profile>, usize)) {
+        f(&mut self.cfg.profiles, self.cfg.active);
+        f(&mut self.applied.0, self.cfg.active);
+    }
+
+    /// Macro `idx` changed: the mouse needs it if a button uses it, else just save it.
+    fn macro_edited(&mut self, idx: usize) {
+        let (a, b) = (self.cfg.active, Binding::Macro(idx));
+        if self.cfg.profile().buttons.contains(&b) || self.applied.0[a].buttons.contains(&b) {
+            self.mark(Dirty::Macros);
+        } else {
+            self.applied.0[a].macros[idx] = self.cfg.profile().macros[idx].clone();
+            self.save_app_config();
+        }
+    }
+
+    /// `applied` itself changed: the mouse needs a full write, whether that's Save or Discard.
+    fn mark_stale(&mut self) {
+        self.stale = true;
+        self.cfg.mouse_unsynced = true;
+        self.mark(Dirty::Full);
+    }
+
+    fn transmit(&mut self, steps: Vec<Step>) {
+        self.cfg.mouse_unsynced = true;
+        self.in_flight = true;
+        self.dev.send(steps);
+    }
+
+    /// Send the saved active profile again, leaving unsaved edits alone.
+    fn resend_applied(&mut self) {
+        self.stale = false;
+        self.transmit(device::full_profile_steps(&self.applied.0[self.applied.1]));
+        if self.cfg.active == self.applied.1 && self.cfg.profiles == self.applied.0 {
+            self.dirty.clear(); // that was everything
+        }
+    }
+
+    /// "Sync now": write the whole profile again. With auto-save off that's the saved one;
+    /// unsaved edits keep waiting for the button.
+    fn sync_now(&mut self) {
+        if self.cfg.auto_save {
+            self.mark(Dirty::Full);
+        } else {
+            self.resend_applied();
+            self.save_app_config();
+        }
+    }
+
+    /// Once everything sent is confirmed, say so and clear the "send again" mark.
+    fn check_confirmed(&mut self, st: &device::Status) {
+        if !self.in_flight || st.pending_jobs > 0 {
+            return;
+        }
+        if !st.connected {
+            if std::mem::take(&mut self.say_saved) {
+                self.toast(self.t("The mouse isn't connected. Your settings will be sent when it is."));
+            }
+            return; // nothing can have been confirmed
+        }
+        if st.last_write_failed || st.resync_needed {
+            if std::mem::take(&mut self.say_saved) {
+                self.toast(self.t("The mouse isn't confirming changes. They were sent, but may not have applied."));
+            }
+            return; // still in flight: a retry follows (`take_resync`)
+        }
+        self.in_flight = false;
+        if self.cfg.mouse_unsynced && !self.stale {
+            self.cfg.mouse_unsynced = false;
+            self.save_app_config();
+        }
+        if std::mem::take(&mut self.say_saved) {
+            self.toast(self.t("Saved to the mouse"));
+        }
+    }
+
     fn switch_profile(&mut self, idx: usize, send_to_mouse: bool) {
+        if !send_to_mouse && idx < self.cfg.profiles.len() {
+            // the tray already sent and saved it; unsaved edits stay waiting
+            if idx != self.cfg.active {
+                self.cfg.active = idx;
+                self.sel_macro = 0;
+                self.clear_transient_state();
+            }
+            self.applied.1 = idx;
+            self.stale = false;
+            self.in_flight = true;
+            self.cfg.mouse_unsynced = true;
+            if self.cfg.auto_save {
+                self.applied.0 = self.cfg.profiles.clone();
+            }
+            if self.applied.0 == self.cfg.profiles {
+                self.dirty.clear();
+            }
+            self.save_app_config();
+            return;
+        }
         if idx >= self.cfg.profiles.len() || idx == self.cfg.active {
             return;
         }
         self.cfg.active = idx;
         self.sel_macro = 0;
         self.clear_transient_state();
-        if send_to_mouse {
-            self.mark(Dirty::Full);
-            if self.cfg.auto_save {
-                self.toast(format!("Applying “{}” to the mouse…", self.cfg.profile().name));
-            }
-        } else {
-            self.dirty.clear();
-            self.applied = (self.cfg.profiles.clone(), idx);
-            self.cfg.save();
+        self.mark(Dirty::Full);
+        if self.cfg.auto_save {
+            self.toast(format!("Applying “{}” to the mouse…", self.cfg.profile().name));
         }
     }
 
@@ -478,12 +652,15 @@ impl App {
         self.send_pending();
     }
 
-    /// "Reset": go back to what the mouse currently has.
+    /// "Discard": go back to the saved profiles, which the mouse normally has already.
     fn discard_pending(&mut self) {
         self.cfg.profiles = self.applied.0.clone();
         self.cfg.active = self.applied.1.min(self.cfg.profiles.len().saturating_sub(1));
         self.dirty.clear();
         self.clear_transient_state();
+        if self.stale {
+            self.resend_applied();
+        }
         self.cfg.save();
     }
 
@@ -514,7 +691,9 @@ impl App {
             steps
         };
         self.dirty.clear();
-        self.dev.send(steps);
+        self.stale = false;
+        self.applied = (self.cfg.profiles.clone(), self.cfg.active);
+        self.transmit(steps);
         self.cfg.save();
     }
 }
@@ -835,10 +1014,22 @@ impl eframe::App for App {
         if self.take_tray_cmds() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if self.start_hidden {
+            if crate::tray::is_window_visible() {
+                // eframe has shown the first frame (cloaked, so nobody saw it)
+                self.start_hidden = false;
+                crate::tray::hide();
+                crate::tray::cloak(false);
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        // In the tray, frames only run for the work up to the panels, driven by `tray::wake`.
+        let in_tray = crate::tray::in_tray();
 
         // remember where the window is, saved once it has stopped moving for a second
         let (outer, inner, minimized) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().minimized));
-        if let (Some(o), Some(n), false) = (outer, inner, minimized.unwrap_or(false)) {
+        if let (Some(o), Some(n), false) = (outer, inner, minimized.unwrap_or(false) || in_tray || self.start_hidden) {
             let r = [o.min.x, o.min.y, n.width(), n.height()];
             if self.cfg.window.is_none_or(|w| w.iter().zip(&r).any(|(a, b)| (a - b).abs() > 1.0)) {
                 if self.window_seen != Some(r) {
@@ -877,20 +1068,32 @@ impl eframe::App for App {
             self.dirty.clear();
         }
         self.flush();
-        if !self.dirty.is_empty() {
+        if !self.dirty.is_empty() && !in_tray {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if self.dev.take_resync() {
-            self.mark(Dirty::Full);
+        let status = self.dev.snapshot();
+        self.check_confirmed(&status);
+        if self.dev.take_resync() && !self.stale {
+            if self.cfg.auto_save {
+                self.mark(Dirty::Full);
+            } else {
+                // only what was saved: unsaved edits keep waiting for the button
+                self.resend_applied();
+                self.save_app_config();
+            }
             self.toast(self.t("The mouse missed a change: re-sending your settings"));
         }
-        let status = self.dev.snapshot();
-        if self.cfg.low_battery_alert {
+        if self.cfg.low_battery_alert && !self.start_hidden {
             match status.battery {
                 Some((1, lvl)) if lvl <= 2 => {
                     if !self.low_battery_warned {
                         self.low_battery_warned = true;
-                        self.toast(self.t("Low battery (≤20%) — connect your mouse to charge"));
+                        let msg = self.t("Low battery (≤20%) — connect your mouse to charge");
+                        if in_tray {
+                            crate::tray::notify(msg);
+                        } else {
+                            self.toast(msg);
+                        }
                     }
                 }
                 Some((state, lvl)) if state == 2 || state == 3 || lvl >= 4 => {
@@ -910,9 +1113,11 @@ impl eframe::App for App {
                 self.cfg.active,
                 self.cfg.language,
             );
-            tray.update_profiles(&self.cfg.profiles);
+            // a switch from the tray sends saved settings only
+            let saved = if self.unsaved() { &self.applied.0 } else { &self.cfg.profiles };
+            tray.update_profiles(saved);
             if key != self.tray_menu_key {
-                tray.sync_menu(&self.cfg.profiles, self.cfg.active, self.cfg.language);
+                tray.sync_menu(saved, self.cfg.active, self.cfg.language);
                 self.tray_menu_key = key;
             }
         }
@@ -922,6 +1127,9 @@ impl eframe::App for App {
             self.toast(self.t("The mouse isn't confirming changes. They were sent, but may not have applied."));
         }
         self.told_no_reply = gave_up;
+        if in_tray {
+            return;
+        }
         if status.pending_jobs > 0 {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -982,7 +1190,7 @@ impl eframe::App for App {
         // and the page has equal 26 px gaps left and right (4 + the 22 px scrollbar lane).
         const BAR_X: f32 = (210.0 + 26.0 - 26.0) / 2.0;
         // Unsaved-changes banner (only when auto-save is off).
-        let pending = !self.cfg.auto_save && !self.dirty.is_empty();
+        let pending = self.unsaved();
         let shown = ctx.animate_bool_with_time_and_easing(
             egui::Id::new("unsaved-anim"),
             pending,
@@ -1037,7 +1245,8 @@ impl eframe::App for App {
                 });
             if save && pending {
                 self.send_pending();
-                self.toast(self.t("Saved to the mouse"));
+                self.say_saved = true;
+                self.toast(self.t("Saving to mouse…"));
             } else if reset && pending {
                 self.discard_pending();
                 self.toast(self.t("Changes discarded"));
@@ -1083,7 +1292,11 @@ impl eframe::App for App {
         } else if !self.cfg.auto_save && !self.dirty.is_empty() {
             self.discard_pending();
         }
-        self.dev.shutdown();
+        crate::tray::hide(); // finishing the write can take a few seconds
+        if self.dev.shutdown() {
+            self.check_confirmed(&self.dev.snapshot());
+        }
+        // cut off or unanswered: `mouse_unsynced` stays saved and the next start sends it again
     }
 }
 
@@ -1375,12 +1588,13 @@ impl App {
                     self.cfg.snapshot("restore");
                     let window = self.cfg.window;
                     self.cfg = Config { window, library_imported: true, ..*c };
-                    self.cfg.save();
+                    self.applied = (self.cfg.profiles.clone(), self.cfg.active);
                     self.mouse_tex = load_mouse_texture(ui.ctx(), self.cfg.black_mouse);
                     self.sel_macro = 0;
                     self.clear_transient_state();
                     self.profile_confirm = None;
-                    self.mark(Dirty::Full);
+                    self.mark_stale();
+                    self.save_app_config();
                     self.toast(self.t("Backup restored"));
                 }
             }
@@ -2085,12 +2299,13 @@ impl App {
                     .min_size(vec2(ui.available_width(), 40.0));
                 if ui.add(create).clicked() {
                     let n = self.cfg.profile().macros.len() + 1;
-                    self.p().macros.push(Macro { name: format!("Macro {n}"), events: vec![], repeat: 0, loops: 1, kind: 2 });
+                    let m = Macro { name: format!("Macro {n}"), events: vec![], repeat: 0, loops: 1, kind: 2 };
+                    self.edit_both(|ps, a| ps[a].macros.push(m.clone()));
                     self.sel_macro = n - 1;
                     self.sel_event = None;
                     self.editing_event = false;
                     self.macro_search.clear();
-                    self.cfg.save();
+                    self.save_app_config();
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.macro_search).hint_text("Search macros").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 6)));
                 ui.add_space(2.0);
@@ -2148,7 +2363,10 @@ impl App {
                     if ui.small_button("Import official library").clicked() {
                         let lib = store::import_official_library();
                         let n = store::merge_macros(self.p(), &lib);
-                        self.cfg.save();
+                        let macros = &self.cfg.profile().macros;
+                        let new = macros[macros.len() - n..].to_vec();
+                        self.applied.0[self.cfg.active].macros.extend(new);
+                        self.save_app_config();
                         self.toast(if n == 0 { "Library already up to date".to_string() } else { format!("Added {n} macro(s)") });
                     }
                 });
@@ -2156,24 +2374,15 @@ impl App {
     }
 
     fn capture_recording(&mut self, ctx: &egui::Context) {
+        let fixed = self.fixed_delay();
         let Some(rec) = self.recording.as_mut() else { return };
         let idx = self.sel_macro;
-        let mut events = Vec::new();
-        ctx.input(|i| {
-            let m = i.modifiers;
-            for (bit, code, now) in [(rec.mods.ctrl, 0xE0u8, m.ctrl), (rec.mods.shift, 0xE1, m.shift), (rec.mods.alt, 0xE2, m.alt)] {
-                if bit != now {
-                    events.push((code, now));
-                }
+        let events = ctx.input(|i| {
+            let mut clip = keys::clipboard_keys();
+            if !i.focused {
+                clip.iter_mut().for_each(|k| k.1 = false); // typed into another window
             }
-            rec.mods = m;
-            for e in &i.events {
-                if let egui::Event::Key { key, pressed, repeat: false, .. } = e {
-                    if let Some(code) = keys::egui_to_hid(*key) {
-                        events.push((code, *pressed));
-                    }
-                }
-            }
+            rec.step(i.modifiers, &i.events, &clip)
         });
         if events.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -2182,27 +2391,19 @@ impl App {
         let now = Instant::now();
         let measured = now.duration_since(rec.last).as_millis().clamp(1, u16::MAX as u128) as u16;
         rec.last = now;
-        let fixed = self.fixed_delay();
         let Some(m) = self.cfg.profile_mut().macros.get_mut(idx) else {
             self.recording = None;
             return;
         };
         let before_len = m.events.len();
-        if let Some(prev) = m.events.last_mut() {
-            prev.delay_ms = fixed.unwrap_or(measured);
-        }
-        for (code, down) in events {
-            if m.events.len() < protocol::MAX_MACRO_EVENTS {
-                m.events.push(MacroEvent { code, down, delay_ms: fixed.unwrap_or(10) });
-            }
-        }
+        let filled = record(&mut m.events, &events, fixed.unwrap_or(measured), fixed.unwrap_or(10), &mut rec.full);
         let added = m.events.len() != before_len;
+        if filled {
+            self.recording = None;
+            self.toast("Macro is full: recording stopped");
+        }
         if added {
-            if self.cfg.profile().buttons.contains(&Binding::Macro(idx)) {
-                self.mark(Dirty::Macros);
-            } else {
-                self.cfg.save();
-            }
+            self.macro_edited(idx);
         }
         ctx.request_repaint();
     }
@@ -2222,7 +2423,7 @@ impl App {
                 .find(|(was, _, now)| !*was && *now)
                 .map(|(_, c, _)| c);
             i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, repeat: false, .. } => keys::egui_to_hid(*key),
+                egui::Event::Key { key, physical_key, pressed: true, repeat: false, .. } => keys::event_to_hid(*key, *physical_key),
                 _ => None,
             }).or(modk)
         });
@@ -2243,11 +2444,7 @@ impl App {
         let at = sel.filter(|&s| s + 2 < m.events.len()).map(|s| s + 1).unwrap_or(m.events.len() - 2);
         self.sel_event = Some(at + 1);
         self.sel_delay = false;
-        if self.cfg.profile().buttons.contains(&Binding::Macro(self.sel_macro)) {
-            self.mark(Dirty::Macros);
-        } else {
-            self.cfg.save();
-        }
+        self.macro_edited(self.sel_macro);
     }
 
     /// Delay applied to new events, or None to keep recorded timing.
@@ -2261,10 +2458,10 @@ impl App {
             Some(mut m) => {
                 m.sanitize();
                 let name = m.name.clone();
-                self.p().macros.push(m);
+                self.edit_both(|ps, a| ps[a].macros.push(m.clone()));
                 self.sel_macro = self.cfg.profile().macros.len() - 1;
                 self.sel_event = None;
-                self.cfg.save();
+                self.save_app_config();
                 self.toast(format!("Imported “{name}”"));
             }
             None => self.toast("That file isn't a Rust Shark macro"),
@@ -2386,6 +2583,12 @@ impl App {
                             if over { " · the end won't fit on the mouse" } else { "" })).size(12.0).color(if over { BAD } else { MUTED }));
                     });
                 });
+                let cut = protocol::shortened_waits(&m.events);
+                if cut > 0 {
+                    ui.label(RichText::new(format!(
+                        "{cut} long wait{} will only last 1.27 s: the mouse has room for {} waits longer than that per macro (one over 51 s counts as two).",
+                        if cut == 1 { "" } else { "s" }, protocol::MAX_LONG_WAITS)).size(12.0).color(BAD));
+                }
                 let sel = self.sel_event.filter(|&i| i < m.events.len());
                 let sel_d = self.sel_delay && sel.is_some_and(|i| m.events[i].delay_ms > 0);
                 let mut select_now = None;
@@ -2666,7 +2869,7 @@ impl App {
                         record_clicked |= ui.add_sized(vec2(ui.available_width(), 38.0), record_btn()).clicked();
                     }
                     if record_clicked {
-                        self.recording = if rec { None } else { Some(Recorder { last: Instant::now(), mods: ui.input(|i| i.modifiers) }) };
+                        self.recording = if rec { None } else { Some(Recorder::new(ui.input(|i| i.modifiers))) };
                         self.sel_event = None;
                         self.editing_event = false;
                     }
@@ -2701,20 +2904,19 @@ impl App {
         }
 
         if delete {
-            let p = self.p();
-            delete_macro_at(p, idx);
+            let (a, b) = (self.cfg.active, Binding::Macro(idx));
+            let used = self.cfg.profile().buttons.contains(&b) || self.applied.0[a].buttons.contains(&b);
+            self.edit_both(|ps, a| delete_macro_at(&mut ps[a], idx));
             self.clear_transient_state();
-            self.mark(Dirty::Buttons);
+            if used {
+                self.mark_stale(); // its button went back to its default
+            }
+            self.save_app_config();
             return;
         }
         if m != before {
-            let assigned = self.cfg.profile().buttons.contains(&Binding::Macro(idx));
             self.p().macros[idx] = m;
-            if assigned {
-                self.mark(Dirty::Macros);
-            } else {
-                self.cfg.save();
-            }
+            self.macro_edited(idx);
         }
     }
 
@@ -2995,15 +3197,16 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("+  New")).clicked() {
                     let name = format!("Profile {}", self.cfg.profiles.len() + 1);
-                    self.cfg.profiles.push(Profile { name, ..Profile::default() });
-                    self.cfg.save();
+                    let p = Profile { name, ..Profile::default() };
+                    self.edit_both(|ps, _| ps.push(p.clone()));
+                    self.save_app_config();
                 }
                 if ui.button(tr("Duplicate")).clicked() {
                     let mut p = self.cfg.profile().clone();
                     p.name = format!("{} copy", p.name);
                     p.sanitize();
-                    self.cfg.profiles.push(p);
-                    self.cfg.save();
+                    self.edit_both(|ps, _| ps.push(p.clone()));
+                    self.save_app_config();
                 }
                 if ui.button(tr("Rename")).clicked() {
                     self.rename = Some(self.cfg.profile().name.clone());
@@ -3018,8 +3221,8 @@ impl App {
                     r.request_focus();
                     let done = ui.button(tr("Save")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if done && !name.trim().is_empty() {
-                        self.p().name = name.trim().to_string();
-                        self.cfg.save();
+                        self.edit_both(|ps, a| ps[a].name = name.trim().to_string());
+                        self.save_app_config();
                     } else if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.rename = Some(name);
                     }
@@ -3031,7 +3234,7 @@ impl App {
         card(ui, tr("Tools"), |ui| {
             setting_row(ui, tr("Re-send everything"), tr("Writes the whole active profile to the mouse"), |ui| {
                 if ui.button(tr("Sync now")).clicked() {
-                    self.mark(Dirty::Full);
+                    self.sync_now();
                     self.toast(tr("Sending full profile…"));
                 }
             });
@@ -3043,8 +3246,8 @@ impl App {
                             Ok(p) => {
                                 self.cfg.snapshot("import");
                                 let name = p.name.clone();
-                                self.cfg.profiles.push(p);
-                                self.cfg.save();
+                                self.edit_both(|ps, _| ps.push(p.clone()));
+                                self.save_app_config();
                                 self.toast(format!("Imported “{name}”"));
                             }
                             Err(_) => self.toast(tr("That file isn't a valid Rust Shark profile")),
@@ -3071,12 +3274,12 @@ impl App {
                         Some(ps) => {
                             self.cfg.snapshot("import");
                             let n = ps.len();
-                            self.cfg.profiles.extend(ps.into_iter().map(|mut p| {
+                            for mut p in ps {
                                 p.name = format!("{} (imported)", p.name);
                                 p.sanitize();
-                                p
-                            }));
-                            self.cfg.save();
+                                self.edit_both(|all, _| all.push(p.clone()));
+                            }
+                            self.save_app_config();
                             self.toast(format!("Imported {n} profile(s)"));
                         }
                         None => self.toast(tr("No official app data found")),
@@ -3105,18 +3308,23 @@ impl App {
                     match what {
                         // never remove the last profile (the button is disabled then anyway)
                         ProfileConfirm::Delete if self.cfg.profiles.len() > 1 => {
-                            self.cfg.profiles.remove(self.cfg.active);
+                            let gone = self.cfg.active;
+                            self.edit_both(|ps, a| drop(ps.remove(a)));
                             self.cfg.active = 0;
+                            self.applied.1 = index_after_delete(self.applied.1, gone);
                             self.sel_macro = 0;
                             self.clear_transient_state();
-                            self.mark(Dirty::Full);
+                            self.mark_stale();
+                            self.save_app_config();
                         }
                         ProfileConfirm::Delete => {}
                         ProfileConfirm::Reset => {
-                            *self.p() = Profile { name, ..Profile::default() };
+                            let p = Profile { name, ..Profile::default() };
+                            self.edit_both(|ps, a| ps[a] = p.clone());
                             self.sel_macro = 0;
                             self.clear_transient_state();
-                            self.mark(Dirty::Full);
+                            self.mark_stale();
+                            self.save_app_config();
                         }
                     }
                 }
@@ -3485,6 +3693,28 @@ fn draw_mouse(ui: &Ui, rect: Rect) {
     }
 }
 
+/// Append recorded presses and releases (HID code, down), `waited` ms after the action
+/// before them (left as it was if nothing gets added). A press only goes in if its
+/// release is sure to fit too; the first that doesn't sets `full`. True once recording
+/// should stop: full, with nothing left to release.
+fn record(m: &mut Vec<MacroEvent>, new: &[(u8, bool)], waited: u16, delay_ms: u16, full: &mut bool) -> bool {
+    let before = m.len();
+    let old = m.last_mut().map(|prev| std::mem::replace(&mut prev.delay_ms, waited));
+    for &(code, down) in new {
+        if down {
+            *full |= !protocol::room_for_press(m);
+        }
+        // a release without its press belongs to a key that was refused
+        if if down { !*full } else { protocol::open_keys(m).contains(&code) } {
+            m.push(MacroEvent { code, down, delay_ms });
+        }
+    }
+    if let (Some(old), true) = (old, m.len() == before) {
+        m[before - 1].delay_ms = old;
+    }
+    *full && protocol::open_keys(m).is_empty()
+}
+
 /// Insert a press + release pair after `sel` (or at the end), refusing if it would exceed
 /// `MAX_MACRO_EVENTS` so a release event is never silently truncated.
 fn insert_click_pair(events: &mut Vec<MacroEvent>, sel: Option<usize>, code: u8, delay_ms: u16) -> bool {
@@ -3495,6 +3725,16 @@ fn insert_click_pair(events: &mut Vec<MacroEvent>, sel: Option<usize>, code: u8,
     events.insert(at, MacroEvent { code, down: false, delay_ms });
     events.insert(at, MacroEvent { code, down: true, delay_ms });
     true
+}
+
+/// Where active profile `active` ends up once profile `gone` is removed (the first one if
+/// it was the active one itself).
+fn index_after_delete(active: usize, gone: usize) -> usize {
+    match active.cmp(&gone) {
+        std::cmp::Ordering::Less => active,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => active - 1,
+    }
 }
 
 /// Remove macro `idx`, restore any button using it to its factory default, and shift higher indices.
@@ -3516,6 +3756,167 @@ fn delete_macro_at(p: &mut Profile, idx: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// Ctrl+C: egui reports Copy instead of the press, then only the release.
+    #[test]
+    fn recorder_keeps_clipboard_shortcuts() {
+        let (c, up, down) = (0x06, [(0x06, false)], [(0x06, true)]);
+        let rec = || Recorder { last: Instant::now(), mods: Default::default(), held: BTreeSet::new(), ignore: BTreeSet::new(), full: false };
+        let none = egui::Modifiers::NONE;
+
+        let mut r = rec();
+        assert_eq!(r.step(egui::Modifiers::CTRL, &[], &up), [(0xE0, true)]);
+        assert_eq!(r.step(egui::Modifiers::CTRL, &[egui::Event::Copy], &down), [(c, true)]);
+        assert_eq!(r.step(egui::Modifiers::CTRL, &[egui::Event::Copy], &down), []); // key repeat
+        assert_eq!(r.step(egui::Modifiers::CTRL, &[key(egui::Key::C, false)], &up), [(c, false)]);
+        // tapped within one frame
+        assert_eq!(r.step(egui::Modifiers::CTRL, &[egui::Event::Copy, key(egui::Key::C, false)], &up), [(c, true), (c, false)]);
+
+        // a plain C is recorded once, though both sources report it
+        let mut r = rec();
+        assert_eq!(r.step(none, &[key(egui::Key::C, true)], &down), [(c, true)]);
+        assert_eq!(r.step(none, &[key(egui::Key::C, false)], &up), [(c, false)]);
+
+        // keys already down when recording started aren't part of it
+        let mut r = rec();
+        r.ignore.insert(c);
+        assert_eq!(r.step(none, &[key(egui::Key::Enter, false)], &down), []);
+        assert_eq!(r.step(none, &[key(egui::Key::C, false)], &up), []);
+        assert_eq!(r.step(none, &[key(egui::Key::C, true)], &down), [(c, true)]);
+    }
+
+    #[test]
+    fn full_recording_ends_with_everything_released() {
+        let mut m = vec![MacroEvent { code: 4, down: false, delay_ms: 10 }; 45];
+        let mut full = false;
+        assert!(!record(&mut m, &[(0xE1, true), (5, true)], 70, 10, &mut full)); // room for both releases
+        assert!(!record(&mut m, &[(6, true), (6, false), (5, false)], 10, 10, &mut full)); // 6 is refused
+        assert!(full && record(&mut m, &[(0xE1, false)], 10, 10, &mut full));
+        assert_eq!((m.len(), m[44].delay_ms), (49, 70));
+        let done = m.clone();
+        assert!(record(&mut m, &[(7, true)], 900, 10, &mut full)); // refused: nothing changes
+        assert_eq!(m, done);
+        assert!(protocol::open_keys(&m).is_empty());
+    }
+
+    /// An app with auto-save off, profiles A and B, a throwaway settings file and a fake mouse.
+    fn manual_app(test: impl FnOnce(&mut App, std::sync::mpsc::Receiver<Vec<Step>>)) {
+        let _env = crate::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rust-shark-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("SHARK_CONFIG", dir.join("config.json"));
+        let (mut cfg, _) = Config::load();
+        cfg.auto_save = false;
+        cfg.profiles = ["A", "B"].map(|n| Profile { name: n.into(), ..Profile::default() }).to_vec();
+        let (dev, rx) = Device::fake();
+        test(&mut App::build(&egui::Context::default(), cfg, dev), rx);
+        std::env::remove_var("SHARK_CONFIG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dpi_packet(steps: &[Step]) -> Vec<u8> {
+        steps.iter().find_map(|s| match s { Step::Packet(p) if p[0] == 0x04 => Some(p.clone()), _ => None }).unwrap()
+    }
+
+    #[test]
+    fn discard_keeps_new_and_renamed_items() {
+        manual_app(|app, rx| {
+            app.p().polling = 8;
+            app.mark(Dirty::Polling);
+            app.edit_both(|ps, _| ps.push(Profile { name: "C".into(), ..Profile::default() }));
+            app.edit_both(|ps, a| ps[a].name = "A2".into());
+            app.edit_both(|ps, a| ps[a].macros.push(Macro { name: "m".into(), events: vec![], repeat: 0, loops: 1, kind: 2 }));
+            app.p().macros[0].loops = 7;
+            app.macro_edited(0); // no button uses it: saved right away
+            app.save_app_config();
+            assert_eq!(Config::load().0.profile().polling, 1); // the pending edit isn't on disk
+
+            app.discard_pending();
+            let saved = Config::load().0;
+            assert_eq!(saved.profiles, app.cfg.profiles);
+            assert_eq!(saved.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A2", "B", "C"]);
+            assert_eq!((saved.profile().polling, saved.profile().macros[0].loops), (1, 7));
+            assert!(rx.try_recv().is_err()); // the mouse already has it
+        });
+    }
+
+    #[test]
+    fn discard_sends_what_the_mouse_never_got() {
+        manual_app(|app, rx| {
+            app.edit_both(|ps, a| drop(ps.remove(a)));
+            app.applied.1 = index_after_delete(app.applied.1, 0);
+            app.mark_stale();
+            app.discard_pending();
+            assert_eq!(app.cfg.profile().name, "B");
+            assert!(rx.try_recv().is_ok());
+            assert!(Config::load().0.mouse_unsynced);
+        });
+    }
+
+    #[test]
+    fn retry_leaves_unsaved_edits_alone_and_confirmation_clears_the_mark() {
+        manual_app(|app, rx| {
+            let saved = protocol::pkt_dpi(app.cfg.profile());
+            app.p().dpi_units[0] = 100;
+            app.mark(Dirty::Dpi);
+            app.resend_applied();
+            assert_eq!(dpi_packet(&rx.try_recv().unwrap()), saved);
+            assert!(app.unsaved());
+
+            let mut st = device::Status { last_write_failed: true, ..Default::default() };
+            app.say_saved = true;
+            app.check_confirmed(&st);
+            assert!(app.toast.as_ref().is_some_and(|t| t.0.contains("isn't connected")));
+            st.connected = true;
+            app.say_saved = true;
+            app.check_confirmed(&st);
+            assert!(app.cfg.mouse_unsynced && app.in_flight);
+            assert!(app.toast.as_ref().is_some_and(|t| t.0.contains("confirming")));
+            (st.last_write_failed, st.connected) = (false, false);
+            app.check_confirmed(&st);
+            assert!(app.cfg.mouse_unsynced);
+            st.connected = true;
+            app.check_confirmed(&st);
+            assert!(!app.cfg.mouse_unsynced && !Config::load().0.mouse_unsynced);
+        });
+    }
+
+    #[test]
+    fn sync_now_works_with_auto_save_off() {
+        manual_app(|app, rx| {
+            app.sync_now();
+            assert!(rx.try_recv().is_ok() && !app.unsaved());
+
+            let saved = protocol::pkt_dpi(app.cfg.profile());
+            app.p().dpi_units[0] = 100;
+            app.mark(Dirty::Dpi);
+            app.sync_now();
+            assert_eq!(dpi_packet(&rx.try_recv().unwrap()), saved);
+            assert!(app.unsaved());
+        });
+    }
+
+    #[test]
+    fn tray_switch_keeps_unsaved_edits() {
+        manual_app(|app, _rx| {
+            app.p().polling = 8;
+            app.mark(Dirty::Polling);
+            app.switch_profile(1, false);
+            assert!(app.unsaved());
+            assert_eq!((app.cfg.active, app.cfg.profiles[0].polling), (1, 8));
+            let saved = Config::load().0;
+            assert_eq!((saved.active, saved.profiles[0].polling), (1, 1));
+        });
+    }
+
+    #[test]
+    fn active_index_follows_deletes() {
+        assert_eq!([(0, 1), (1, 1), (2, 1)].map(|(a, g)| index_after_delete(a, g)), [0, 0, 1]);
+    }
 
     #[test]
     fn insert_click_pair_rejects_overflow_without_dropping_release() {

@@ -58,11 +58,13 @@ pub fn t(lang: Lang, en: &'static str) -> &'static str {
         "Discard" => "Descartar",
         "Go back to what's on the mouse" => "Voltar ao que está salvo no mouse",
         "Saved to the mouse" => "Salvo no mouse",
+        "The mouse isn't connected. Your settings will be sent when it is." => "O mouse não está conectado. Suas configurações serão enviadas quando ele estiver.",
         "Changes discarded" => "Alterações descartadas",
         "The mouse missed a change: re-sending your settings" => "O mouse perdeu uma alteração: reenviando configurações",
         "The mouse isn't confirming changes. They were sent, but may not have applied." => "O mouse não confirmou as alterações. Elas foram enviadas, mas podem não ter sido aplicadas.",
         "Imported your settings from the official app" => "Configurações importadas do app oficial",
         "Your settings file couldn't be read; kept a copy as config.json.bad" => "Não foi possível ler o arquivo de configuração; uma cópia foi salva como config.json.bad",
+        "Your settings file couldn't be read. Using defaults for now; the file is left as it was." => "Não foi possível ler o arquivo de configuração. Usando os padrões por enquanto; o arquivo não foi alterado.",
         "Imported your macro library from the official app" => "Biblioteca de macros importada do app oficial",
         "Low battery (≤20%) — connect your mouse to charge" => "Bateria baixa (≤20%) — conecte o mouse para carregar",
 

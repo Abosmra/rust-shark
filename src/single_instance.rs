@@ -3,9 +3,7 @@
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 pub struct SingleInstance(HANDLE);
 
@@ -29,13 +27,9 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn focus_existing_window() {
     let title = wide("Rust Shark");
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
-        }
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+    if !hwnd.is_null() {
+        crate::tray::bring_up(hwnd);
     }
 }
 

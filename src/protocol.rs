@@ -313,8 +313,7 @@ fn macro_buffer(slot: u8, m: &Macro) -> [u8; 131] {
     b[5] = m.repeat;
     b[6] = m.repeat;
     b[7] = m.loops.max(1);
-    let entries = encode_events(&m.events);
-    let entries = &entries[..entries.len().min(MAX_MACRO_EVENTS)];
+    let entries = encode_events(&fit_events(&m.events));
     for (k, (t, code)) in entries.iter().enumerate() {
         b[29 + k * 2] = *t;
         b[30 + k * 2] = *code;
@@ -327,6 +326,45 @@ fn macro_buffer(slot: u8, m: &Macro) -> [u8; 131] {
 /// Max "long wait" filler entries per macro (same budget as the official app).
 pub const MAX_LONG_WAITS: usize = 10;
 
+/// Keys (or mouse buttons) pressed but not released by the end of `events`.
+pub fn open_keys(events: &[MacroEvent]) -> Vec<u8> {
+    let mut open = Vec::new();
+    for e in events {
+        open.retain(|&c| c != e.code);
+        if e.down {
+            open.push(e.code);
+        }
+    }
+    open
+}
+
+/// Is there still room to press one more key and release everything that's down?
+pub fn room_for_press(events: &[MacroEvent]) -> bool {
+    encode_events(events).len() + open_keys(events).len() + 2 <= MAX_MACRO_EVENTS
+}
+
+/// The part of `events` that fits on the mouse. If the end has to go, keys still down at
+/// the cut are released there, so the cut can't leave one stuck.
+fn fit_events(events: &[MacroEvent]) -> Vec<MacroEvent> {
+    if encode_events(events).len() <= MAX_MACRO_EVENTS {
+        return events.to_vec();
+    }
+    (0..events.len())
+        .rev()
+        .map(|n| {
+            let mut v = events[..n].to_vec();
+            v.extend(open_keys(&events[..n]).into_iter().map(|code| MacroEvent { code, down: false, delay_ms: 10 }));
+            v
+        })
+        .find(|v| encode_events(v).len() <= MAX_MACRO_EVENTS)
+        .unwrap_or_default()
+}
+
+/// How many waits are cut to 1.27 s because the macro has used up `MAX_LONG_WAITS`.
+pub fn shortened_waits(events: &[MacroEvent]) -> usize {
+    encode(events).1
+}
+
 /// Encode events into (timing byte, code) pairs.
 ///
 /// Delays up to 1270 ms fit in the event itself (10 ms units). Longer delays
@@ -335,6 +373,11 @@ pub const MAX_LONG_WAITS: usize = 10;
 /// app (which truncates n to 8 bits, so a 65.5 s wait became 14.2 s), waits
 /// above 51 s are split across several fillers.
 pub fn encode_events(events: &[MacroEvent]) -> Vec<(u8, u8)> {
+    encode(events).0
+}
+
+/// `encode_events`, and how many waits had to be shortened.
+fn encode(events: &[MacroEvent]) -> (Vec<(u8, u8)>, usize) {
     let enc = |ms: u16, down: bool| {
         // Bits 0-6 = delay in 10 ms units (min 1), bit 7 = release. The official app
         // ORs 0x01 into every byte, so even unit counts play 10 ms long (its "40 ms"
@@ -344,6 +387,7 @@ pub fn encode_events(events: &[MacroEvent]) -> Vec<(u8, u8)> {
     };
     let mut out = Vec::new();
     let mut fillers = 0;
+    let mut shortened = 0;
     for e in events {
         if e.delay_ms <= MAX_MACRO_DELAY_MS {
             out.push((enc(e.delay_ms, e.down), e.code));
@@ -353,6 +397,7 @@ pub fn encode_events(events: &[MacroEvent]) -> Vec<(u8, u8)> {
             let need = (q as usize).div_ceil(255);
             if fillers + need > MAX_LONG_WAITS {
                 out.push((enc(MAX_MACRO_DELAY_MS, e.down), e.code));
+                shortened += 1;
                 continue;
             }
             out.push((enc(r, e.down), e.code));
@@ -364,7 +409,7 @@ pub fn encode_events(events: &[MacroEvent]) -> Vec<(u8, u8)> {
             }
         }
     }
-    out
+    (out, shortened)
 }
 
 /// A macro is sent as three 64-byte chunks.
@@ -543,6 +588,35 @@ mod tests {
         assert_eq!(encode_events(&[ev(0xF1, false, 30)]), vec![(0x83, 0xF1)]);
         assert_eq!(encode_events(&[ev(0xF1, true, 35)]), vec![(0x04, 0xF1)]);
         assert_eq!(encode_events(&[ev(0xF1, true, 0)]), vec![(0x01, 0xF1)]);
+    }
+
+    #[test]
+    fn cut_macro_releases_held_keys() {
+        let ev = |code, down, delay_ms| MacroEvent { code, down, delay_ms };
+        // 42 actions, 9 of them with a long wait: 51 slots, and slot 50 is a press
+        let mut e: Vec<_> = (0..42u8).map(|i| ev(4 + i / 2, i % 2 == 0, if i < 9 { 1500 } else { 10 })).collect();
+        assert_eq!(encode_events(&e).len(), 51);
+        let fit = fit_events(&e);
+        assert!(open_keys(&fit).is_empty() && encode_events(&fit).len() <= MAX_MACRO_EVENTS);
+        assert_eq!(fit[..], e[..40]);
+        // held across the cut: released at the end
+        e.insert(0, ev(0xE1, true, 10));
+        let fit = fit_events(&e);
+        assert_eq!(fit.last(), Some(&ev(0xE1, false, 10)));
+        assert!(open_keys(&fit).is_empty() && encode_events(&fit).len() <= MAX_MACRO_EVENTS);
+        // one that fits is never changed, even if it ends on a press
+        assert_eq!(fit_events(&e[..3]), e[..3]);
+
+        assert!(room_for_press(&[ev(4, false, 10); 48]) && !room_for_press(&[ev(4, false, 10); 49]));
+        let mut held = vec![ev(4, false, 10); 47];
+        held.push(ev(5, true, 10));
+        assert!(!room_for_press(&held));
+    }
+
+    #[test]
+    fn shortened_waits_are_counted() {
+        let waits = |n| vec![MacroEvent { code: 4, down: true, delay_ms: 5000 }; n];
+        assert_eq!([shortened_waits(&waits(10)), shortened_waits(&waits(12))], [0, 2]);
     }
 
     #[test]

@@ -205,8 +205,53 @@ pub fn egui_to_hid(k: egui::Key) -> Option<u8> {
     })
 }
 
+/// HID usage for a key event, for macros. The mouse replays key positions, so this goes by
+/// the physical key: the typed character would be the wrong key on another layout, and
+/// Shift+1 would arrive as "!".
+pub fn event_to_hid(key: egui::Key, physical: Option<egui::Key>) -> Option<u8> {
+    match (physical, key) {
+        (Some(p), _) => egui_to_hid(p),
+        // egui can't place the extra key beside right Shift ("/ ?" on Brazilian ABNT2 keyboards)
+        (None, egui::Key::Slash | egui::Key::Questionmark) => Some(0x87),
+        (None, k) => egui_to_hid(k),
+    }
+}
+
+/// Letter-block scan code (set 1) -> HID usage.
+fn scancode_to_hid(sc: u32) -> Option<u8> {
+    const ROWS: [(u32, &[u8]); 3] = [
+        (0x10, &[0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13, 0x2F, 0x30]), // Q..P [ ]
+        (0x1E, &[0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x33, 0x34, 0x35]), // A..L ; ' `
+        (0x2B, &[0x31, 0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10, 0x36, 0x37, 0x38]),       // \ Z..M , . /
+    ];
+    ROWS.iter().find_map(|(first, codes)| codes.get(sc.checked_sub(*first)? as usize).copied())
+}
+
+/// The keys egui turns into Cut / Copy / Paste instead of reporting their press (Ctrl+X/C/V,
+/// Shift+Delete, Ctrl/Shift+Insert): (HID usage, held down right now).
+pub fn clipboard_keys() -> Vec<(u8, bool)> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_DELETE, VK_INSERT};
+    let letter = |c: u8| scancode_to_hid(unsafe { MapVirtualKeyW(c as u32, MAPVK_VK_TO_VSC) });
+    [(b'X' as u16, letter(b'X')), (b'C' as u16, letter(b'C')), (b'V' as u16, letter(b'V')), (VK_INSERT, Some(0x49)), (VK_DELETE, Some(0x4C))]
+        .into_iter()
+        .filter_map(|(vk, code)| Some((code?, unsafe { GetAsyncKeyState(vk as i32) } < 0)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn macros_record_key_positions() {
+        use egui::Key;
+        assert_eq!(super::event_to_hid(Key::Exclamationmark, Some(Key::Num1)), Some(0x1E)); // Shift+1
+        assert_eq!(super::event_to_hid(Key::A, Some(Key::Q)), Some(0x14)); // A on AZERTY
+        assert_eq!(super::event_to_hid(Key::A, None), Some(0x04));
+        assert_eq!(super::event_to_hid(Key::Slash, None), Some(0x87)); // ABNT2
+        let hid = |sc| super::scancode_to_hid(sc);
+        assert_eq!([hid(0x2D), hid(0x2E), hid(0x2F)], [Some(0x1B), Some(0x06), Some(0x19)]); // X C V
+        assert_eq!([hid(0x1D), hid(0x2A), hid(0x36), hid(0)], [None; 4]);
+    }
+
     #[test]
     fn every_lighting_mode_appears_once() {
         // all firmware modes except the ones the X6 can't show (8, 9, 10, 11)

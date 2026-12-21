@@ -4,7 +4,8 @@
 use crate::keys;
 use crate::protocol::{Binding, Macro, MacroEvent, Profile};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -45,6 +46,32 @@ pub struct Config {
     /// UI language (defaults to Windows UI language on first run).
     #[serde(default = "crate::i18n::system_default")]
     pub language: crate::i18n::Lang,
+    /// Settings were sent (or are due) but the mouse hasn't confirmed them yet. Still set
+    /// at startup = the last run ended before a write finished, so send everything again.
+    #[serde(default)]
+    pub mouse_unsynced: bool,
+}
+
+impl Config {
+    fn new(profiles: Vec<Profile>) -> Self {
+        Config {
+            profiles,
+            active: 0,
+            library_imported: false,
+            use_default_delay: true,
+            default_delay: 10,
+            auto_save: true,
+            close_to_tray: false,
+            start_minimized: false,
+            black_mouse: false,
+            window: None,
+            check_updates: true,
+            auto_backup: true,
+            low_battery_alert: true,
+            language: crate::i18n::system_default(),
+            mouse_unsynced: false,
+        }
+    }
 }
 
 /// Saved window rect `[x, y, w, h]`, read without loading the whole config.
@@ -56,10 +83,42 @@ pub fn saved_window() -> Option<[f32; 4]> {
 
 static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Save only which profile is active, leaving the rest of the file as it is
+/// There is a settings file on disk that couldn't be read or set aside: it must become
+/// config.json.bad before anything may be saved over it.
+static UNREAD_FILE: AtomicBool = AtomicBool::new(false);
+
+/// Move an unreadable settings file out of the way; true once nothing is left to lose.
+fn set_aside(path: &Path) -> bool {
+    let ok = match std::fs::rename(path, path.with_extension("json.bad")) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    UNREAD_FILE.store(!ok, Ordering::SeqCst);
+    ok
+}
+
+/// The settings file's bytes, or None if there is none. A file that is only briefly
+/// locked (antivirus, backup or sync tools) is retried for up to a second.
+fn read_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read(path) {
+            Ok(b) => return Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries >= 10 => return Err(e),
+            Err(_) => tries += 1,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Save only which profile is active (just sent to the mouse), leaving the rest of the file as it is
 /// (for the tray, which switches profiles while the app isn't running frames).
 pub fn save_active(idx: usize) {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if UNREAD_FILE.load(Ordering::SeqCst) {
+        return;
+    }
     let p = config_path();
     let Ok(s) = std::fs::read_to_string(&p) else { return };
     let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&s) else { return };
@@ -67,6 +126,7 @@ pub fn save_active(idx: usize) {
         return;
     }
     v["active"] = idx.into();
+    v["mouse_unsynced"] = true.into(); // cleared once the mouse confirms the switch
     if let Ok(out) = serde_json::to_string_pretty(&v) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, out).is_ok() {
@@ -171,14 +231,17 @@ impl Config {
                 return (cfg, "library");
             }
         }
+        if UNREAD_FILE.load(Ordering::SeqCst) {
+            return (cfg, "unreadable");
+        }
         (cfg, how)
     }
 
     fn load_inner() -> (Config, &'static str) {
         let path = config_path();
-        let mut recovered = false;
-        if let Ok(s) = std::fs::read_to_string(&path) {
-            match serde_json::from_str::<Config>(&s) {
+        let recovered = match read_config(&path) {
+            Ok(None) => false,
+            Ok(Some(bytes)) => match serde_json::from_slice::<Config>(&bytes) {
                 Ok(mut c) if !c.profiles.is_empty() => {
                     for p in &mut c.profiles {
                         p.sanitize();
@@ -187,22 +250,29 @@ impl Config {
                     return (Config { active, ..c }, "loaded");
                 }
                 // unreadable: keep it as config.json.bad so the next save can't destroy it
-                _ => recovered = std::fs::rename(&path, path.with_extension("json.bad")).is_ok(),
+                _ => {
+                    set_aside(&path);
+                    true
+                }
+            },
+            // still locked or not permitted: `save` sets it aside before writing
+            Err(_) => {
+                UNREAD_FILE.store(true, Ordering::SeqCst);
+                true
             }
+        };
+        match import_official() {
+            Some(profiles) => (Config::new(profiles), if recovered { "recovered" } else { "imported" }),
+            None => (Config::new(vec![Profile::default()]), if recovered { "recovered" } else { "default" }),
         }
-        if recovered {
-            let profiles = import_official().unwrap_or_else(|| vec![Profile::default()]);
-            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true, language: crate::i18n::system_default() }, "recovered");
-        }
-        if let Some(profiles) = import_official() {
-            return (Config { profiles, active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true, language: crate::i18n::system_default() }, "imported");
-        }
-        (Config { profiles: vec![Profile::default()], active: 0, library_imported: false, use_default_delay: true, default_delay: 10, auto_save: true, close_to_tray: false, start_minimized: false, window: None, black_mouse: false, check_updates: true, auto_backup: true, low_battery_alert: true, language: crate::i18n::system_default() }, "default")
     }
 
     pub fn save(&self) {
         let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let p = config_path();
+        if UNREAD_FILE.load(Ordering::SeqCst) && !set_aside(&p) {
+            return; // still locked: never overwrite settings that couldn't be read
+        }
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -220,8 +290,8 @@ impl Config {
         if !self.auto_backup {
             return;
         }
-        // without the window position: moving the window isn't a change worth a backup
-        let Ok(json) = serde_json::to_string_pretty(&Config { window: None, ..self.clone() }) else { return };
+        // without the window position and sync state: those aren't changes worth a backup
+        let Ok(json) = serde_json::to_string_pretty(&Config { window: None, mouse_unsynced: false, ..self.clone() }) else { return };
         let dir = backups_dir();
         let list = list_backups();
         if list.first().and_then(|b| std::fs::read_to_string(&b.path).ok()).as_deref() == Some(json.as_str()) {

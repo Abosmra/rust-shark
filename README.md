@@ -31,12 +31,13 @@ service, and it starts instantly.
 - **Profiles**: multiple profiles, imported from the official app on first run; switch from
   the top bar or the tray menu; export/import a single profile as JSON
 - **Auto-save** or an explicit Save / Reset bar; every write is confirmed by the mouse and
-  retried if it's missed (e.g. while the mouse sleeps)
+  retried if it's missed (e.g. while the mouse sleeps), even after a restart
 - **DPI indicator**: blink, static or off when you change DPI (a firmware option the
   official app doesn't expose)
 - **System tray**: close to tray, start with Windows, start minimized; the tooltip shows
   battery, connection and the active profile
-- **Low-battery warning** at 20% or below (can be turned off)
+- **Low-battery warning** at 20% or below, as a Windows notification while in the tray
+  (can be turned off)
 - **Languages**: English and Portuguese (Brazil), picked from the Windows language and
   switchable in Settings (the Portuguese translation is partial)
 - **One instance**: opening Rust Shark again brings up the running window instead of a
@@ -81,8 +82,9 @@ cargo test
 
 ### Releasing
 
-CI builds and tests every push. To publish a release, bump `version` in `Cargo.toml`, then
-push a tag; the workflow attaches the built `.exe`:
+CI builds and tests every push. To publish a release, bump `version` in `Cargo.toml`, run
+`cargo check` so `Cargo.lock` gets it too, commit both, then push a tag with the same version;
+the workflow attaches the built `.exe`:
 
 ```bash
 git tag v1.2.0

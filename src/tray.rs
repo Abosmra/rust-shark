@@ -1,7 +1,8 @@
 //! System tray icon, hide/show of the main window, profile switching, and "start with Windows".
 //!
 //! The window is hidden and shown with Win32 directly: once egui's own window is
-//! invisible it stops running frames, so it couldn't bring itself back.
+//! invisible it stops running frames, so it couldn't bring itself back. While hidden,
+//! `wake` and a once-a-second tick run a frame anyway, for retries, battery and tooltip.
 
 use crate::device::Device;
 use crate::i18n::{t, Lang};
@@ -13,15 +14,19 @@ use std::sync::{mpsc, Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_GUID, NIF_INFO, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_PAINT,
 };
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
 static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
+/// `hide` was called (as opposed to the window not having been shown yet).
+static HIDDEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The tray icon, its profile check items and the menu language, for the menu
@@ -39,6 +44,7 @@ fn set_checked(active: usize) {
     });
 }
 
+/// Also how `notify` finds the icon: without `with_guid`, it needs another way.
 const TRAY_GUID: u128 = 0x7a9e_4c21_8b3d_4f12_a6e5_91c3_0b4d_8e72;
 
 pub enum TrayCmd {
@@ -72,7 +78,7 @@ impl TrayState {
         self.icon.set_menu(Some(Box::new(menu)));
     }
 
-    /// Keep the profiles a hidden-window switch sends in step with edits.
+    /// Keep the profiles a hidden-window switch sends in step with saved edits.
     pub fn update_profiles(&self, profiles: &[Profile]) {
         if let Ok(mut snap) = self.profiles_snap.lock() {
             if snap.as_slice() != profiles {
@@ -95,6 +101,45 @@ pub fn is_window_visible() -> bool {
     !h.is_null() && unsafe { IsWindowVisible(h) != 0 }
 }
 
+/// Hidden in the tray. (A second launch shows the window from outside, so ask Windows too.)
+pub fn in_tray() -> bool {
+    HIDDEN.load(Ordering::SeqCst) && !is_window_visible()
+}
+
+/// Run a frame soon, also while hidden: Windows never sends paint messages to a hidden
+/// window, so post one. (egui's own repaint request would only make its loop spin then.)
+pub fn wake(ctx: &egui::Context) {
+    if in_tray() {
+        unsafe { PostMessageW(hwnd(), WM_PAINT, 0, 0) };
+    } else {
+        ctx.request_repaint();
+    }
+}
+
+/// Keep the window off the screen (it counts as visible to egui) while its first frame,
+/// which eframe always shows, is drawn. `hide` then `cloak(false)` ends it.
+pub fn cloak(on: bool) {
+    let v: i32 = on as i32;
+    unsafe { DwmSetWindowAttribute(hwnd(), DWMWA_CLOAK as u32, &v as *const i32 as _, 4) };
+}
+
+/// Windows notification from the tray icon, for warnings while the window is hidden.
+pub fn notify(text: &str) {
+    let mut n: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    n.uFlags = NIF_INFO | NIF_GUID;
+    n.guidItem = windows_sys::core::GUID::from_u128(TRAY_GUID);
+    n.dwInfoFlags = NIIF_WARNING;
+    // both stay zero-terminated: the last unit is never written
+    for (d, c) in n.szInfoTitle[..63].iter_mut().zip("Rust Shark".encode_utf16()) {
+        *d = c;
+    }
+    for (d, c) in n.szInfo[..255].iter_mut().zip(text.encode_utf16()) {
+        *d = c;
+    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) };
+}
+
 /// Remember the main window (from eframe's creation context).
 pub fn set_window(cc: &eframe::CreationContext<'_>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -111,17 +156,27 @@ fn hwnd() -> HWND {
 
 pub fn hide() {
     if !hwnd().is_null() {
+        HIDDEN.store(true, Ordering::SeqCst);
         unsafe { ShowWindow(hwnd(), SW_HIDE) };
     }
 }
 
 pub fn show() {
     if !hwnd().is_null() {
-        unsafe {
-            ShowWindow(hwnd(), SW_SHOW);
-            ShowWindow(hwnd(), SW_RESTORE);
-            SetForegroundWindow(hwnd());
+        HIDDEN.store(false, Ordering::SeqCst);
+        cloak(false); // in case it's opened while still starting hidden
+        bring_up(hwnd());
+    }
+}
+
+/// Show a hidden or minimized window and focus it, leaving a maximized one maximized.
+pub fn bring_up(h: HWND) {
+    unsafe {
+        ShowWindow(h, SW_SHOW);
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
         }
+        SetForegroundWindow(h);
     }
 }
 
@@ -209,8 +264,8 @@ pub fn create(
                     });
                     ctx.request_repaint();
                 } else if let Some(p) = snap_ref.lock().ok().and_then(|s| s.get(idx).cloned()) {
-                    // The app runs no frames while hidden, so it won't see this until the
-                    // window is shown: save the choice and refresh the tray right here.
+                    // Hidden: send, save and refresh the tray right here, without
+                    // waiting for the app's next frame.
                     dev.send(crate::device::full_profile_steps(&p));
                     crate::store::save_active(idx);
                     LIVE.with(|l| {
@@ -223,7 +278,7 @@ pub fn create(
                         idx,
                         already_sent: true,
                     });
-                    ctx.request_repaint();
+                    wake(&ctx);
                 }
             }
             Some(MenuAction::Quit) => {
@@ -233,10 +288,12 @@ pub fn create(
                 if !h.is_null() {
                     unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
                 }
-                ctx.request_repaint();
+                wake(&ctx);
                 let dev_exit = dev.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    // only if the normal exit is stuck: it may use all of SHUTDOWN_WAIT and
+                    // then still has settings to save
+                    std::thread::sleep(crate::device::SHUTDOWN_WAIT + std::time::Duration::from_secs(2));
                     dev_exit.shutdown();
                     std::process::exit(0);
                 });
@@ -254,6 +311,12 @@ pub fn create(
         .build()
         .ok()?;
     LIVE.with(|l| l.borrow_mut().0 = Some(tray_icon.clone()));
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if in_tray() {
+            unsafe { PostMessageW(hwnd(), WM_PAINT, 0, 0) };
+        }
+    });
 
     Some(TrayState {
         icon: tray_icon,

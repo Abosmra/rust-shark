@@ -67,13 +67,20 @@ pub struct Device {
     tx: mpsc::Sender<Vec<Step>>,
     pub status: Arc<Mutex<Status>>,
     finished: Arc<AtomicBool>,
+    /// The app is quitting: don't spend retries on a mouse that isn't answering.
+    closing: Arc<AtomicBool>,
 }
+
+/// Longest wait for queued writes when quitting. A full profile takes about 1.5 s, plus
+/// up to 3 s per macro.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
 
 impl Device {
     pub fn start(ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let finished = Arc::new(AtomicBool::new(false));
+        let closing = Arc::new(AtomicBool::new(false));
         // Test hook: SHARK_OFFLINE never touches USB; SHARK_FAKE_BATTERY="state,level"
         // pretends a mouse is connected with that battery report.
         if std::env::var_os("SHARK_OFFLINE").is_some() {
@@ -86,15 +93,23 @@ impl Device {
                 s.battery = Some((a, b));
             }
             finished.store(true, Ordering::SeqCst);
-            return Device { tx, status, finished };
+            return Device { tx, status, finished, closing };
         }
         let st = status.clone();
         let fin = finished.clone();
+        let cls = closing.clone();
         std::thread::Builder::new()
             .name("shark-usb".into())
-            .spawn(move || worker(rx, st, ctx, fin))
+            .spawn(move || worker(rx, st, ctx, fin, cls))
             .expect("spawn usb thread");
-        Device { tx, status, finished }
+        Device { tx, status, finished, closing }
+    }
+
+    /// A device whose jobs the test receives itself.
+    #[cfg(test)]
+    pub fn fake() -> (Self, mpsc::Receiver<Vec<Step>>) {
+        let (tx, rx) = mpsc::channel();
+        (Device { tx, status: Arc::default(), finished: Arc::new(AtomicBool::new(true)), closing: Arc::default() }, rx)
     }
 
     pub fn send(&self, steps: Vec<Step>) {
@@ -126,15 +141,15 @@ impl Device {
     }
 
     /// Ask the worker thread to finish queued writes, close USB handles, and exit.
-    pub fn shutdown(&self) {
-        if self.finished.load(Ordering::SeqCst) {
-            return;
-        }
+    /// False if they were still running when the wait ran out.
+    pub fn shutdown(&self) -> bool {
+        self.closing.store(true, Ordering::SeqCst);
         let _ = self.tx.send(vec![Step::Shutdown]);
         let start = Instant::now();
-        while !self.finished.load(Ordering::SeqCst) && start.elapsed() < Duration::from_millis(1500) {
+        while !self.finished.load(Ordering::SeqCst) && start.elapsed() < SHUTDOWN_WAIT {
             std::thread::sleep(Duration::from_millis(20));
         }
+        self.finished.load(Ordering::SeqCst)
     }
 }
 
@@ -183,19 +198,20 @@ struct Conn {
     wired: bool,
     /// Last write result seen: (accepted, report id).
     ack: Option<(bool, u8)>,
+    closing: Arc<AtomicBool>,
 }
 
 /// How a settings write ended.
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Sent {
     Confirmed,
-    /// Written, but the mouse never answered (asleep, or out of range).
+    /// Written, but the mouse never accepted it (asleep, out of range, or it kept rejecting it).
     NoReply,
     /// The USB write itself failed: the receiver is gone.
     Lost,
 }
 
-fn connect(api: &mut hidapi::HidApi) -> Option<Conn> {
+fn connect(api: &mut hidapi::HidApi, closing: &Arc<AtomicBool>) -> Option<Conn> {
     let _ = api.refresh_devices();
     for pid in protocol::PIDS {
         let devs: Vec<_> = api
@@ -210,7 +226,7 @@ fn connect(api: &mut hidapi::HidApi) -> Option<Conn> {
                 Err(_) => continue,
             };
             if let Some(feature) = Feature::open(f.path()) {
-                return Some(Conn { status_dev, feature, wired: pid == 0xFA61, ack: None });
+                return Some(Conn { status_dev, feature, wired: pid == 0xFA61, ack: None, closing: closing.clone() });
             }
         }
     }
@@ -234,7 +250,7 @@ impl Conn {
                                 s.awaiting_wake = false;
                                 if s.battery != Some((state, level)) {
                                     s.battery = Some((state, level));
-                                    ctx.request_repaint();
+                                    crate::tray::wake(ctx);
                                 }
                             }
                             StatusMsg::Ack { ok, report } => {
@@ -245,7 +261,7 @@ impl Conn {
                             }
                             StatusMsg::DpiLevel(l) => {
                                 s.dpi_event = Some(l);
-                                ctx.request_repaint();
+                                crate::tray::wake(ctx);
                             }
                             StatusMsg::Other(_) => {}
                         }
@@ -267,6 +283,7 @@ impl Conn {
         for _ in 0..3 {
             match self.write_wait(data, 1000, st, ctx) {
                 Some(Some(true)) => return Sent::Confirmed,
+                Some(None) if self.closing.load(Ordering::SeqCst) => return Sent::NoReply,
                 Some(_) => {} // rejected or no reply: try again
                 None => return Sent::Lost,
             }
@@ -297,16 +314,29 @@ impl Conn {
     }
 
     fn send_macro(&mut self, chunks: &[Vec<u8>], st: &Mutex<Status>, ctx: &egui::Context) -> Sent {
+        // Up to a second per chunk, like the official app; a reply ends the wait early.
+        upload_macro(chunks, |c| self.write_wait(c, 1000, st, ctx))
+    }
+}
+
+/// Send a macro's chunks with `write` (see `Conn::write_wait`), up to 3 times if the mouse
+/// rejects it. Only the reply to the last chunk counts, as that one completes the checksum.
+/// shortcut: replies to chunks aren't confirmed on the X6 yet, so silence isn't treated as
+/// a failure here; make it one if chunks turn out to be acked.
+fn upload_macro(chunks: &[Vec<u8>], mut write: impl FnMut(&[u8]) -> Option<Option<bool>>) -> Sent {
+    for _ in 0..3 {
+        let mut reply = None;
         for c in chunks {
-            // Up to a second per chunk, like the official app; a reply ends the wait early.
-            // shortcut: per-chunk replies aren't confirmed on the X6 yet, so silence isn't
-            // treated as a failure here; make it one if chunks turn out to be acked.
-            if self.write_wait(c, 1000, st, ctx).is_none() {
-                return Sent::Lost;
+            match write(c) {
+                Some(r) => reply = r,
+                None => return Sent::Lost,
             }
         }
-        Sent::Confirmed
+        if reply != Some(false) {
+            return Sent::Confirmed;
+        }
     }
+    Sent::NoReply
 }
 
 struct FinishGuard(Arc<AtomicBool>);
@@ -316,7 +346,7 @@ impl Drop for FinishGuard {
     }
 }
 
-fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Context, finished: Arc<AtomicBool>) {
+fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Context, finished: Arc<AtomicBool>, closing: Arc<AtomicBool>) {
     let _guard = FinishGuard(finished);
     let mut api = match hidapi::HidApi::new() {
         Ok(a) => a,
@@ -328,14 +358,14 @@ fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Cont
     loop {
         if conn.is_none() && last_try.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
             last_try = Some(Instant::now());
-            conn = connect(&mut api);
+            conn = connect(&mut api, &closing);
             let mut s = lock_status(&st);
             s.connected = conn.is_some();
             s.wired = conn.as_ref().map(|c| c.wired).unwrap_or(false);
             if conn.is_none() {
                 s.battery = None;
             }
-            ctx.request_repaint();
+            crate::tray::wake(&ctx);
         }
 
         match rx.try_recv() {
@@ -359,6 +389,9 @@ fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Cont
                         }
                         if r == Sent::NoReply {
                             result = Sent::NoReply; // keep going: the rest may still land
+                            if closing.load(Ordering::SeqCst) {
+                                break;
+                            }
                         }
                     }
                 } else {
@@ -387,7 +420,7 @@ fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Cont
                     s.connected = false;
                     s.battery = None;
                 }
-                ctx.request_repaint();
+                crate::tray::wake(&ctx);
                 continue;
             }
             Err(mpsc::TryRecvError::Disconnected) => return,
@@ -401,7 +434,7 @@ fn worker(rx: mpsc::Receiver<Vec<Step>>, st: Arc<Mutex<Status>>, ctx: egui::Cont
                     let mut s = lock_status(&st);
                     s.connected = false;
                     s.battery = None;
-                    ctx.request_repaint();
+                    crate::tray::wake(&ctx);
                 }
             }
             None => std::thread::sleep(Duration::from_millis(200)),
@@ -414,6 +447,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejected_macro_is_retried_then_reported() {
+        let chunks = vec![vec![0u8]; 3];
+        // replies to each write in turn, then the result and how many writes it took
+        let run = |replies: &[Option<Option<bool>>]| {
+            let mut n = 0;
+            let r = upload_macro(&chunks, |_| {
+                n += 1;
+                replies[(n - 1) % replies.len()]
+            });
+            (r, n)
+        };
+        let (ok, no, quiet) = (Some(Some(true)), Some(Some(false)), Some(None));
+        assert_eq!(run(&[ok]), (Sent::Confirmed, 3));
+        assert_eq!(run(&[quiet]), (Sent::Confirmed, 3));
+        assert_eq!(run(&[no, no, ok]), (Sent::Confirmed, 3)); // only the last reply counts
+        assert_eq!(run(&[ok, ok, no, ok, ok, ok]), (Sent::Confirmed, 6));
+        assert_eq!(run(&[no]), (Sent::NoReply, 9));
+        assert_eq!(run(&[ok, None]), (Sent::Lost, 2));
+    }
+
+    #[test]
     fn send_on_closed_channel_does_not_leak_pending_jobs() {
         let (tx, rx) = mpsc::channel();
         drop(rx);
@@ -421,6 +475,7 @@ mod tests {
             tx,
             status: Arc::new(Mutex::new(Status::default())),
             finished: Arc::new(AtomicBool::new(true)),
+            closing: Arc::default(),
         };
         dev.send(vec![Step::Pause(1)]);
         assert_eq!(dev.snapshot().pending_jobs, 0);
