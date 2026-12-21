@@ -1,6 +1,6 @@
 [package]
 name = "rust-shark"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 description = "Fast native control app for the Attack Shark X6 mouse"
 license = "MIT"
