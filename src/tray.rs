@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_PAINT,
+    IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WM_CLOSE, WM_PAINT,
 };
 
 static HWND_: AtomicIsize = AtomicIsize::new(0);
@@ -172,7 +172,9 @@ pub fn show() {
 /// Show a hidden or minimized window and focus it, leaving a maximized one maximized.
 pub fn bring_up(h: HWND) {
     unsafe {
-        ShowWindow(h, SW_SHOW);
+        // not plain SW_SHOW for a maximized one: in a second launch it's the process's first
+        // ShowWindow, which Windows replaces with the launcher's setting (usually "normal")
+        ShowWindow(h, if IsZoomed(h) != 0 { SW_SHOWMAXIMIZED } else { SW_SHOW });
         if IsIconic(h) != 0 {
             ShowWindow(h, SW_RESTORE);
         }
